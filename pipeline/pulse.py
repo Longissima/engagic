@@ -37,7 +37,7 @@ from config import config, get_logger
 from database.db_postgres import Database
 from database.models import Jurisdiction
 from exceptions import VendorError
-from pipeline.fetcher import SyncStatus
+from pipeline.fetcher import DEFERRED_RETRY_SECONDS, SyncStatus
 from vendors.factory import get_async_adapter
 from vendors.rate_limiter_async import SLOTS, get_rate_limiter
 from vendors.session_manager_async import AsyncSessionManager
@@ -985,7 +985,8 @@ class PulseWatcher:
         results = await self.conductor.run_sync_cycle(bananas, command="pulse-sync", ranges=ranges)
         completed = [r.city_banana for r in results if r.status is SyncStatus.COMPLETED]
         cleared = await self.db.pulse.clear_dirty(completed, started_at)
-        backed_off = self.record_sync_outcomes(bananas, set(completed))
+        deferred = {r.city_banana for r in results if r.status is SyncStatus.DEFERRED}
+        backed_off = self.record_sync_outcomes(bananas, set(completed), deferred)
         logger.info(
             "pulse sync cycle",
             vendor=vendor,
@@ -1000,12 +1001,16 @@ class PulseWatcher:
         )
         return len(completed)
 
-    def record_sync_outcomes(self, bananas: List[str], completed: set) -> int:
+    def record_sync_outcomes(self, bananas: List[str], completed: set, deferred: set = frozenset()) -> int:
         """Reset completed jurisdictions, push failed ones back; returns how many are backing off."""
         now = time.monotonic()
         for banana in bananas:
             if banana in completed:
                 self.sync_failures.pop(banana, None)
+                continue
+            if banana in deferred:
+                failures = self.sync_failures.get(banana, (0, 0.0))[0]
+                self.sync_failures[banana] = (failures, now + _jittered(DEFERRED_RETRY_SECONDS))
                 continue
             failures = self.sync_failures.get(banana, (0, 0.0))[0] + 1
             delay = min(SYNC_RETRY_CEILING_SECONDS, SYNC_RETRY_FLOOR_SECONDS * 2 ** (failures - 1))

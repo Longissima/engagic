@@ -35,8 +35,9 @@ from vendors.adapters.parsers.router import (
 )
 from vendors.rate_limiter_async import get_rate_limiter
 from vendors.schemas import validate_meeting_output
+from vendors.network_routes import routes_via_tunnel, tunnel_listening
 from vendors.session_manager_async import AsyncSessionManager
-from exceptions import VendorBotWallError, VendorHTTPError
+from exceptions import TunnelDownError, VendorBotWallError, VendorHTTPError
 
 logger = get_logger(__name__).bind(component="vendor")
 
@@ -162,10 +163,17 @@ class AsyncBaseAdapter:
         # sync funnel to archive (see _source_page); same per-fetch lifecycle.
         self.source_pages: Dict[str, Tuple[bytes, str]] = {}
         self._minutes_discovery_only = False
+        # Set when any request needed the residential tunnel: a failed sync that did,
+        # while the tunnel is down, is deferred rather than failed (pipeline/fetcher.py).
+        self.used_tunnel = False
 
         logger.info("initialized async adapter", vendor=vendor, city_slug=city_slug)
 
     async def _get_session(self, url: Optional[str] = None) -> aiohttp.ClientSession:
+        if url and await routes_via_tunnel(url):
+            self.used_tunnel = True
+            if not await tunnel_listening():
+                raise TunnelDownError("Residential tunnel is down", vendor=self.vendor, city_slug=self.slug)
         return await AsyncSessionManager.get_session(self.vendor, url=url)
 
     # Transient aiohttp errors worth retrying. ClientConnectionError is the

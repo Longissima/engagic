@@ -40,6 +40,10 @@ IMPERSONATED_TUNNEL_HOSTS = frozenset({"meetings.municode.com"})
 
 _ROUTE_TTL_SECONDS = 600
 _routes: Dict[str, Tuple[bool, float]] = {}
+# One TCP connect to the proxy at most this often answers "is the tunnel up" for
+# every adapter in the process, so an outage costs one probe, not a timeout per request.
+_TUNNEL_CHECK_SECONDS = 15
+_tunnel_state: Tuple[bool, float] = (True, 0.0)
 
 
 def tunnel_proxy_url() -> str:
@@ -52,6 +56,30 @@ def tunnel_proxy_url() -> str:
     if url.startswith("socks5://"):
         url = "socks5h://" + url[len("socks5://"):]
     return url
+
+
+async def tunnel_listening() -> bool:
+    """Whether the residential tunnel accepts a connection right now.
+
+    It is a reverse SSH forward from a laptop (launchd com.engagic.residential-tunnel):
+    when the laptop sleeps or loses its network nothing listens on the port, and every
+    tunneled request fails with connection refused (05:54-06:10 on 2026-12-09)."""
+    global _tunnel_state
+    now = time.monotonic()
+    if _tunnel_state[1] > now:
+        return _tunnel_state[0]
+    proxy = urlparse(config.RESIDENTIAL_PROXY)
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(proxy.hostname, proxy.port), timeout=3)
+        writer.close()
+        up = True
+    except (OSError, asyncio.TimeoutError):
+        up = False
+    if up != _tunnel_state[0]:
+        log = logger.info if up else logger.warning
+        log("residential tunnel up" if up else "residential tunnel down", proxy=f"{proxy.hostname}:{proxy.port}")
+    _tunnel_state = (up, now + _TUNNEL_CHECK_SECONDS)
+    return up
 
 
 async def routes_via_tunnel(url: str) -> bool:

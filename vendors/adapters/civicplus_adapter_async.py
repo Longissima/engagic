@@ -916,8 +916,13 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         stable_params = {k: v for k, v in query_params.items()
                         if k.lower() not in tracking_params}
 
-        # Build canonical URL for hashing
-        canonical = f"{parsed.netloc}{parsed.path}"
+        # The host is part of the hash, so a tenant that moves domains would mint a
+        # new id for every meeting it already has. `id_host` in civicplus_sites.json
+        # records the host its ids were minted under; set it to the old host
+        # whenever a jurisdiction that has meetings gets a new domain. Hashing
+        # without the host would be cleaner but would re-mint every existing id.
+        host = self._site_config.get("id_host") or parsed.netloc
+        canonical = f"{host}{parsed.path}"
         if stable_params:
             sorted_params = sorted(stable_params.items())
             canonical += "?" + "&".join(f"{k}={v[0]}" for k, v in sorted_params)

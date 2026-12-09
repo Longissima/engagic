@@ -174,6 +174,16 @@ class VendorError(EngagicError):
         super().__init__(message, context)
 
 
+class TunnelDownError(VendorError):
+    """The residential tunnel is not accepting connections.
+
+    A transport outage, not a fact about the jurisdiction: the tunnel is a reverse
+    SSH forward from a laptop, and it drops whenever the laptop sleeps. Syncs that
+    needed it are deferred and retried once it is back, never counted as failures
+    (pipeline/fetcher.py SyncStatus.DEFERRED).
+    """
+
+
 class VendorHTTPError(VendorError):
     """HTTP request to vendor failed
 

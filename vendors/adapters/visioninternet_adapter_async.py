@@ -39,10 +39,10 @@ from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
 from vendors.adapters.base_adapter_async import AsyncBaseAdapter, logger
-from vendors.network_routes import tunnel_proxy_url
+from vendors.network_routes import tunnel_listening, tunnel_proxy_url
 from pipeline.protocols import MetricsCollector
 from config import config
-from exceptions import VendorHTTPError
+from exceptions import TunnelDownError, VendorHTTPError
 
 
 class _CurlCffiResponse:
@@ -135,12 +135,9 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
         if not self._proxy:
             return await super()._request(method, url, **kwargs)
 
-        # Fast-fail if we already know the tunnel is down this cycle
-        if self._tunnel_down:
-            raise VendorHTTPError(
-                "Residential proxy tunnel is down, skipping",
-                vendor=self.vendor, url=url, city_slug=self.slug,
-            )
+        self.used_tunnel = True
+        if self._tunnel_down or not await tunnel_listening():
+            raise TunnelDownError("Residential tunnel is down", vendor=self.vendor, city_slug=self.slug)
 
         session = await self._get_curl_session()
         start_time = time.time()

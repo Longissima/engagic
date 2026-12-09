@@ -34,10 +34,10 @@ from bs4 import BeautifulSoup
 
 from config import get_logger
 from vendors.adapters.html_attrs import string_list_attr
-from exceptions import VendorBotWallError, VendorHTTPError
+from exceptions import TunnelDownError, VendorBotWallError, VendorHTTPError
 from pipeline.protocols import MetricsCollector
 from vendors.adapters.base_adapter_async import BOT_CHALLENGE_RE, AsyncBaseAdapter
-from vendors.network_routes import IMPERSONATED_TUNNEL_HOSTS, tunnel_proxy_url
+from vendors.network_routes import IMPERSONATED_TUNNEL_HOSTS, tunnel_listening, tunnel_proxy_url
 from vendors.rate_limiter_async import get_rate_limiter
 from vendors.adapters.parsers.municode_parser import parse_html_agenda
 
@@ -346,11 +346,9 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         if not self._proxy or not self._needs_impersonation(url):
             return await super()._request(method, url, **kwargs)
 
-        if self._tunnel_down:
-            raise VendorHTTPError(
-                "Residential proxy tunnel is down, skipping",
-                vendor=self.vendor, url=url, city_slug=self.slug,
-            )
+        self.used_tunnel = True
+        if self._tunnel_down or not await tunnel_listening():
+            raise TunnelDownError("Residential tunnel is down", vendor=self.vendor, city_slug=self.slug)
 
         session = await self._get_curl_session()
         await get_rate_limiter().wait_tunnel(self.vendor, url)

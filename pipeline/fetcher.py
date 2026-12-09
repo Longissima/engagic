@@ -18,6 +18,7 @@ from exceptions import VendorBotWallError, VendorError
 from vendors.adapters.base_adapter_async import FetchResult
 from vendors.adapters.parsers.router import seed_city_hints
 from vendors.factory import get_async_adapter, VENDOR_ADAPTERS
+from vendors.network_routes import tunnel_listening
 from vendors.rate_limiter_async import get_rate_limiter
 from config import config, get_logger
 from pipeline.protocols import MetricsCollector, NullMetrics
@@ -55,6 +56,27 @@ class SyncStatus(Enum):
     FAILED = "failed"
     SKIPPED = "skipped"
     CANCELLED = "cancelled"
+    # The transport it needed (the residential tunnel) was down: nothing is known about
+    # the jurisdiction, so it is retried when the transport returns and never backs off.
+    DEFERRED = "deferred"
+
+
+# A deferred jurisdiction keeps its failure count and is retried on this fixed delay by
+# pulse and the sweep; the tunnel probe (vendors/network_routes.tunnel_listening) decides
+# whether the next attempt runs or defers again.
+DEFERRED_RETRY_SECONDS = 300
+
+
+async def _defer_if_tunnel_down(result: "SyncResult", adapter) -> "SyncResult":
+    """A failed sync whose adapter needed the residential tunnel, while the tunnel is
+    down, says nothing about the jurisdiction: defer it. Judged from the tunnel itself,
+    not the error text, since adapters wrap connection failures in their own errors
+    (CivicPlus reports 'agenda discovery failed transiently'). Until 2026-12-09 each
+    outage pushed every tunneled jurisdiction toward the 6h retry ceiling."""
+    if result.status is SyncStatus.FAILED and adapter.used_tunnel and not await tunnel_listening():
+        result.status = SyncStatus.DEFERRED
+        logger.warning("sync deferred: residential tunnel down", city=result.city_banana)
+    return result
 
 
 @dataclass
@@ -74,8 +96,9 @@ class SyncResult:
 # FAILED is sticky (any failed pass degrades the aggregate). PENDING/IN_PROGRESS
 # shouldn't appear in merged results but rank lowest for safety.
 _STATUS_SEVERITY = {
-    SyncStatus.CANCELLED: 4,
-    SyncStatus.FAILED: 3,
+    SyncStatus.CANCELLED: 5,
+    SyncStatus.FAILED: 4,
+    SyncStatus.DEFERRED: 3,
     SyncStatus.COMPLETED: 2,
     SyncStatus.SKIPPED: 1,
     SyncStatus.IN_PROGRESS: 0,
@@ -378,7 +401,7 @@ class Fetcher:
                 result.error_message = str(e)
                 self.metrics.vendor_requests.labels(vendor=vendor, status='error').inc()
                 self.metrics.record_error('vendor', e)
-                return result
+                return await _defer_if_tunnel_down(result, adapter)
 
             if not fetch_result.success:
                 logger.error(
@@ -395,7 +418,7 @@ class Fetcher:
                 result.status = SyncStatus.FAILED
                 result.error_message = f"Adapter failed: {fetch_result.error}"
                 self.metrics.vendor_requests.labels(vendor=vendor, status='adapter_error').inc()
-                return result
+                return await _defer_if_tunnel_down(result, adapter)
 
             all_meetings = fetch_result.meetings
             activation_pending = bool(all_meetings) and not (
@@ -502,7 +525,7 @@ class Fetcher:
             self.metrics.vendor_requests.labels(vendor=vendor, status='error').inc()
             self.metrics.record_error(component="fetcher", error=e)
             logger.error("sync failed", city=city.banana, vendor=vendor, duration_seconds=round(result.duration_seconds, 1), error=str(e))
-        return result
+        return await _defer_if_tunnel_down(result, adapter)
 
     async def _sync_vendor_with_retry(
         self,
@@ -532,7 +555,7 @@ class Fetcher:
                     return result
                 if result.status == SyncStatus.SKIPPED:
                     return result
-                if result.status == SyncStatus.CANCELLED:
+                if result.status in (SyncStatus.CANCELLED, SyncStatus.DEFERRED):
                     return result
                 last_error = result.error_message or "Sync failed"
             except VendorBotWallError as e:

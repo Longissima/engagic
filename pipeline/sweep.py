@@ -24,7 +24,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from config import get_logger
 from database.db_postgres import Database
-from pipeline.fetcher import CITY_SYNC_CONCURRENCY, SyncStatus
+from pipeline.fetcher import CITY_SYNC_CONCURRENCY, DEFERRED_RETRY_SECONDS, SyncStatus
 from vendors.factory import VENDOR_ADAPTERS
 
 logger = get_logger(__name__).bind(component="sweep")
@@ -69,8 +69,13 @@ class Sweeper:
             if result.status is SyncStatus.COMPLETED:
                 self.failures.pop(result.city_banana, None)
                 continue
-            # SKIPPED (no view_id, NEEDS_FIX slug, proxy tunnel down) backs off
-            # like a failure: it is config, and an hourly retry cannot fix it.
+            if result.status is SyncStatus.DEFERRED:
+                # A tunnel outage is no fact about the jurisdiction: its count stands.
+                count = self.failures.get(result.city_banana, (0, 0.0))[0]
+                self.failures[result.city_banana] = (count, now + DEFERRED_RETRY_SECONDS * random.uniform(0.9, 1.1))
+                continue
+            # SKIPPED (no view_id, NEEDS_FIX slug) backs off like a failure: it is
+            # config, and an hourly retry cannot fix it.
             count = self.failures.get(result.city_banana, (0, 0.0))[0] + 1
             delay = min(RETRY_CEILING_SECONDS, RETRY_FLOOR_SECONDS * 2 ** (count - 1))
             self.failures[result.city_banana] = (count, now + delay * random.uniform(0.9, 1.1))
@@ -95,6 +100,7 @@ class Sweeper:
             completed=sum(r.status is SyncStatus.COMPLETED for r in results),
             failed=sum(r.status is SyncStatus.FAILED for r in results),
             skipped=sum(r.status is SyncStatus.SKIPPED for r in results),
+            deferred=sum(r.status is SyncStatus.DEFERRED for r in results),
             meetings_found=sum(r.meetings_found for r in results),
             items_stored=sum(r.items_stored for r in results),
             backed_off=len(self.failures),
