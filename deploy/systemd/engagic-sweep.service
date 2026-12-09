@@ -1,0 +1,32 @@
+# Continuous full sync of every active jurisdiction, no summaries.
+# Pulse keeps signal-watched jurisdictions current; the sweep re-syncs
+# everything else as soon as it is due (hourly floor) and gives watched ones a
+# weekly safety-net full sync. State is jurisdictions.last_synced_at, so a
+# restart or a memory-cap kill resumes where it stopped.
+# Runs as root for the same reason as pulse: adapters rewrite root-only
+# vendor config files under data/.
+# Install: cp deploy/systemd/engagic-sweep.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now engagic-sweep
+[Unit]
+Description=Engagic Sweep (continuous full sync)
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/engagic
+ExecStart=/root/.local/bin/uv run python -m pipeline.conductor sweep
+Restart=always
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+Environment=PYTHONPATH=/opt/engagic
+Environment=MALLOC_ARENA_MAX=2
+Environment=ENGAGIC_POSTGRES_POOL_MAX_SIZE=6
+EnvironmentFile=-/opt/engagic/.env
+EnvironmentFile=-/opt/engagic/.llm_secrets
+LimitNOFILE=65536
+MemoryHigh=1200M
+MemoryMax=1600M
+
+[Install]
+WantedBy=multi-user.target

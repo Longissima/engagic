@@ -71,8 +71,8 @@ Production is one VPS; Postgres, R2 credentials, LLM keys and every service exis
 
 | What | How |
 |---|---|
-| API, MCP, pulse | Long-running systemd services. They load code once, so restart after a deploy. |
-| Sync | Pulse syncs jurisdictions whose signal moved. Cron sweeps cover the rest: `run.sh sync unpulsed` daily and `run.sh sync knowns` weekly. Manual runs use `./run.sh sync <banana \| state \| @file \| knowns \| all \| schools>`. |
+| API, MCP, pulse, sweep | Long-running systemd services. They load code once, so restart after a deploy (`./run.sh restart` restarts the API and both sync daemons). |
+| Sync | Continuous, no summaries. Pulse syncs jurisdictions whose signal moved; `engagic-sweep` re-syncs every other active jurisdiction hourly, stalest first, and gives pulse-watched ones a weekly full sync. Manual runs use `./run.sh sync <banana \| state \| @file \| knowns \| all \| schools>`. |
 | Process | `./run.sh process knowns` for the routine run; `process all` after onboarding so new jurisdictions earn a first summary. |
 | Minutes | Cron: sweep weekly, ingest and vote parsing daily. |
 | Migrations | `uv run python -m database.migrate`. A new migration blocks every new process until it is applied. |

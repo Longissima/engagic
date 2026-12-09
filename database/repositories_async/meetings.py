@@ -42,6 +42,23 @@ class MeetingRepository(BaseRepository):
                     processing_time = COALESCE(EXCLUDED.processing_time, meetings.processing_time),
                     committee_id = COALESCE(EXCLUDED.committee_id, meetings.committee_id),
                     updated_at = CURRENT_TIMESTAMP
+                -- Every sync pass re-stores every meeting in its window; write only
+                -- when a column would change, so updated_at means "last changed"
+                -- and an unchanged resync costs no dead tuple. The row is still
+                -- locked by ON CONFLICT, which the item write below relies on.
+                WHERE (meetings.title, meetings.date, meetings.agenda_url, meetings.packet_url,
+                       meetings.status)
+                      IS DISTINCT FROM
+                      (EXCLUDED.title, EXCLUDED.date, EXCLUDED.agenda_url, EXCLUDED.packet_url,
+                       EXCLUDED.status)
+                   OR (EXCLUDED.agenda_sources IS NOT NULL AND EXCLUDED.agenda_sources IS DISTINCT FROM meetings.agenda_sources)
+                   OR (EXCLUDED.minutes_url IS NOT NULL AND EXCLUDED.minutes_url IS DISTINCT FROM meetings.minutes_url)
+                   OR (EXCLUDED.summary IS NOT NULL AND EXCLUDED.summary IS DISTINCT FROM meetings.summary)
+                   OR (EXCLUDED.participation IS NOT NULL AND EXCLUDED.participation IS DISTINCT FROM meetings.participation)
+                   OR (EXCLUDED.processing_status IS NOT NULL AND EXCLUDED.processing_status IS DISTINCT FROM meetings.processing_status)
+                   OR (EXCLUDED.processing_method IS NOT NULL AND EXCLUDED.processing_method IS DISTINCT FROM meetings.processing_method)
+                   OR (EXCLUDED.processing_time IS NOT NULL AND EXCLUDED.processing_time IS DISTINCT FROM meetings.processing_time)
+                   OR (EXCLUDED.committee_id IS NOT NULL AND EXCLUDED.committee_id IS DISTINCT FROM meetings.committee_id)
                 """,
                 meeting.id,
                 meeting.banana,

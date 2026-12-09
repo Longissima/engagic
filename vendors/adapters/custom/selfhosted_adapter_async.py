@@ -45,9 +45,9 @@ from urllib.parse import unquote, urljoin, urlparse
 from bs4 import BeautifulSoup, Tag
 
 from config import config
-from exceptions import VendorHTTPError
+from exceptions import VendorBotWallError, VendorHTTPError
 from pipeline.protocols import MetricsCollector
-from vendors.adapters.base_adapter_async import AsyncBaseAdapter, logger
+from vendors.adapters.base_adapter_async import BOT_CHALLENGE_RE, AsyncBaseAdapter, logger
 from vendors.utils.documents import looks_like_minutes
 
 
@@ -105,7 +105,6 @@ _GENERIC_LABEL_RE = re.compile(
 
 _TABLE_BLOCK_RE = re.compile(
     r'new TableBlock\(\s*"([0-9a-f-]{36})"\s*,\s*"[^"]*"\s*,\s*"(\{[0-9A-F-]{36}\})"\s*,\s*(-?\d+)')
-_CHALLENGE_RE = re.compile(r"_Incapsula_Resource|cf-chl|challenge-platform|Verifying your browser|Request unsuccessful", re.I)
 _COMMITTEE_RE = re.compile(r"\b(committee|subcommittee|commission|council|panel|task force)\b", re.I)
 _TIME_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?(?![a-z])", re.I)
 _MEETING_WORD_RE = re.compile(r"\b(meeting|committee|board|session|hearing|workshop|retreat|commission|council)\b", re.I)
@@ -479,9 +478,9 @@ class AsyncSelfHostedAdapter(AsyncBaseAdapter):
         html = await response.text(errors="replace")
         # Bot walls answer 200 with a script shell. Parsed, that is "no
         # meetings" and the sync reports success; it must fail instead.
-        if _CHALLENGE_RE.search(html[:4000]) and html.count("<a ") < 5:
-            raise VendorHTTPError(f"Bot challenge page instead of content: {url}", vendor=self.vendor,
-                                  url=url, city_slug=self.slug)
+        if BOT_CHALLENGE_RE.search(html[:4000]) and html.count("<a ") < 5:
+            raise VendorBotWallError(f"Bot challenge page instead of content: {url}", vendor=self.vendor,
+                                     url=url, city_slug=self.slug)
         return html
 
     async def _fetch_index(self, url: str) -> str:

@@ -10,6 +10,7 @@ import asyncio
 import pytest
 from bs4 import BeautifulSoup
 
+from vendors.adapters.base_adapter_async import SYNC_DAYS_BACK, SYNC_DAYS_FORWARD
 from vendors.adapters.escribe_adapter_async import AsyncEscribeAdapter
 from pipeline.utils import MatterWorkSnapshot, normalize_body_text
 from parsing.identifiers import extract_identifier
@@ -382,7 +383,7 @@ async def test_standalone_agenda_uses_pdf_fallback_without_html_agenda(monkeypat
     monkeypatch.setattr(adapter, "_parse_packet_pdf", pdf)
     html = AsyncMock()
     monkeypatch.setattr(adapter, "_fetch_meeting_details", html)
-    result = await adapter._fetch_meetings_impl()
+    result = await adapter._fetch_meetings_impl(SYNC_DAYS_BACK, SYNC_DAYS_FORWARD)
     assert result[0]["items"] == pdf.return_value
     pdf.assert_awaited_once_with(
         "https://pub-portofsandiego.escribemeetings.com/FileStream.ashx?DocumentId=3709",

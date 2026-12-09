@@ -14,22 +14,6 @@ Last audit: 2026-04-12
 
 ## High Priority (Address When Touching)
 
-### Sync cycle wastes 10-14 minutes sleeping unconditionally
-- **File:** `pipeline/fetcher.py:141-144`
-- **Issue:** After every vendor's cities finish, the fetcher sleeps 30-40 seconds unconditionally (`30 + random.uniform(0, 10)`), regardless of whether rate limiting was actually engaged. With 21 vendors, this is 10-14 minutes of pure sleeping per sync cycle.
-- **Fix:** Only sleep if the rate limiter actually delayed during that vendor's sync. Track whether `wait_if_needed()` fired, and skip the inter-vendor sleep if it didn't.
-- **Effort:** Low (10 min)
-- **Trigger:** Immediate -- free performance win
-
-### City prioritization is sequential and double-queries the DB
-- **File:** `pipeline/fetcher.py:328-367`
-- **Issue:** Two problems in one:
-  1. `_prioritize_cities()` at line 365 uses `[(await get_priority(city), city) for city in cities]` -- sequential awaits. With 100 cities at ~300ms per DB round-trip pair, this takes 30s when `asyncio.gather()` could do it in 300ms.
-  2. `_prioritize_cities()` calls `get_city_meeting_frequency()` + `get_city_last_sync()` per city, then `_should_sync_city()` calls the exact same two queries again. 4 DB round-trips per city where 2 would do (400 wasted queries per sync with 200 cities).
-- **Fix:** (a) Replace sequential comprehension with `asyncio.gather()`. (b) Compute priority and sync eligibility in one pass -- return `(priority, should_sync)` from a single function that queries once.
-- **Effort:** Low-Medium (30 min)
-- **Trigger:** Immediate -- 30-120 seconds of sync latency eliminated
-
 ### N+1 item fetches in process_matter
 - **File:** `pipeline/processor.py:480-486`
 - **Issue:** When `metadata["item_ids"]` contains N item IDs, makes N separate `get_agenda_item()` database calls instead of a single batch query. Typical matters have 3-20 items.

@@ -9,9 +9,10 @@ The pipeline moves data from vendor adapters into Postgres and the corpus, and d
 | `engagic-conductor sync <targets>` | `conductor.py` -> `fetcher.Fetcher.sync_cities` | `run.sh sync`, cron sweeps |
 | `engagic-conductor process <targets>` | `conductor.py` -> `processor.Processor.run_pipeline_runtime` | `run.sh process` in a screen session; several can run at once |
 | `engagic-conductor pulse` | `pulse.PulseWatcher.run_forever` | the `engagic-pulse` service |
-| `engagic-conductor daemon` / `fetcher` / `processor` | always-on loops | units exist but are disabled; sync is change-driven and processing is run deliberately |
+| `engagic-conductor sweep` | `sweep.Sweeper.run_forever` | the `engagic-sweep` service |
+| `engagic-conductor processor` | always-on processing loop | unit exists but is disabled; processing (summaries) is run deliberately |
 
-Targets are bananas, state codes, county bananas (which expand to their cities), comma lists or `@file`. The names `run.sh` resolves (`knowns`, `all`, `unpulsed`, `schools`) are documented in `scripts/deploy.sh` `resolve_targets`.
+Targets are bananas, state codes, county bananas (which expand to their cities), comma lists or `@file`. The names `run.sh` resolves (`knowns`, `all`, `schools`) are documented in `scripts/deploy.sh` `resolve_targets`.
 
 ## Sync
 
@@ -26,7 +27,9 @@ Fetcher._sync_city
   -> MeetingSyncOrchestrator.archive_sources(...)       stage 1: originals -> corpus
 ```
 
-**Pulse** (`pulse.py`) replaces syncing on a clock. For each jurisdiction it probes the cheapest signal that moves when something is published: a Legistar delta query, an RSS or agenda feed, or a digest of a small JSON or HTML listing. Only jurisdictions whose signal moved get a sync, narrowed to the hinted dates when they are close together. Probe intervals widen while a jurisdiction stays quiet and back off on failure. A signal is verified per jurisdiction, so a broken feed marks that one row unusable and says nothing about its vendor. BoardBook is excluded because its search index flaps. The daily `sync unpulsed` sweep covers anything pulse is not watching or has not probed cleanly in a day.
+**Pulse** (`pulse.py`) replaces syncing on a clock. For each jurisdiction it probes the cheapest signal that moves when something is published: a Legistar delta query, an RSS or agenda feed, or a digest of a small JSON or HTML listing. Only jurisdictions whose signal moved get a sync, narrowed to the hinted dates when they are close together. Probe intervals widen while a jurisdiction stays quiet and back off on failure. A signal is verified per jurisdiction, so a broken feed marks that one row unusable and says nothing about its vendor. BoardBook is excluded because its search index flaps.
+
+**Sweep** (`sweep.py`, the `engagic-sweep` service) keeps every other active jurisdiction current. One lane per vendor takes the stalest due jurisdictions in batches through the same `run_sync_cycle`: anything pulse is not watching cleanly is due hourly, a pulse-watched one weekly as the safety net for what its signal cannot see. State is `jurisdictions.last_synced_at`, so a restart resumes; failed and skipped jurisdictions back off in memory, 30 minutes doubling to 6 hours. Sync never summarizes.
 
 **The item funnel** (`MeetingSyncOrchestrator._process_agenda_items`) is the single place items enter the database, whether they come from sync, from claim-time chunking (`attach_items`) or from archive imports. In one pass it:
 - drops junk titles (rows of financial tables, bookmark labels) with `quality.classify_title`;

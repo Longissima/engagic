@@ -515,6 +515,17 @@ class PipelineLifecycleRepository(BaseRepository):
                         ELSE pipeline_outbox.work_generation END,
                     published_at = CASE WHEN {recurrence} THEN NULL
                         ELSE pipeline_outbox.published_at END
+                -- Mirrors the SET: a superseded or still-pending intent is
+                -- rewritten; one already publishing, published or dead-lettered
+                -- keeps every column (bar stale claim fields), so re-recording
+                -- it on each sync pass only left a dead tuple.
+                WHERE ({recurrence})
+                   OR pipeline_outbox.status NOT IN ('publishing', 'published', 'dead_letter')
+                   OR (pipeline_outbox.status <> 'publishing'
+                       AND (pipeline_outbox.claimed_at IS NOT NULL
+                            OR pipeline_outbox.lease_owner IS NOT NULL
+                            OR pipeline_outbox.lease_expires_at IS NOT NULL
+                            OR pipeline_outbox.claim_token IS NOT NULL))
                 """,
                 event_key,
                 event_type,
@@ -911,12 +922,30 @@ class PipelineLifecycleRepository(BaseRepository):
         conn: Optional[Connection] = None,
     ) -> None:
         async with self._ensure_conn(conn) as connection:
+            # The journal records how a meeting's ingest changed, not that a
+            # sync pass saw it: every pass re-reads the whole window, and an
+            # unconditional insert added a row per meeting per pass.
             await connection.execute(
                 """
                 INSERT INTO meeting_ingest_audits (
                     meeting_id, banana, vendor, slug, source_path,
                     item_count, attachment_count, audit
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+                )
+                SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM (
+                        SELECT banana, vendor, slug, source_path, item_count,
+                               attachment_count, audit
+                        FROM meeting_ingest_audits
+                        WHERE meeting_id = $1
+                        ORDER BY observed_at DESC
+                        LIMIT 1
+                    ) latest
+                    WHERE (latest.banana, latest.vendor, latest.slug, latest.source_path,
+                           latest.item_count, latest.attachment_count, latest.audit)
+                          IS NOT DISTINCT FROM
+                          ($2::text, $3::text, $4::text, $5::text, $6::int, $7::int, $8::jsonb)
+                )
                 """,
                 meeting_id,
                 banana,

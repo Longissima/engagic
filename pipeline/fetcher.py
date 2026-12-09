@@ -14,7 +14,7 @@ from asyncpg.exceptions import DeadlockDetectedError, SerializationError
 from database.db_postgres import Database
 from database.models import Jurisdiction
 from database.repositories_async.jurisdictions import JurisdictionSyncStats
-from exceptions import VendorError
+from exceptions import VendorBotWallError, VendorError
 from vendors.adapters.base_adapter_async import FetchResult
 from vendors.adapters.parsers.router import seed_city_hints
 from vendors.factory import get_async_adapter, VENDOR_ADAPTERS
@@ -147,43 +147,6 @@ class Fetcher:
         else:
             self._shutdown_event.clear()
 
-    async def sync_all(self) -> List[SyncResult]:
-        """Sync all active jurisdictions due for refresh.
-
-        Loads adaptive scheduling inputs once, filters jurisdictions that are
-        not due, then enters the same canonical vendor-parallel path used by
-        explicit targets.
-        """
-        start_time = time.time()
-        self.failed_cities.clear()
-        await self._ensure_chunker_hints()
-
-        cities = await self.db.jurisdictions.get_all_cities(status="active")
-        logger.info("starting full sync", candidate_count=len(cities))
-
-        sync_stats = await self.db.jurisdictions.get_city_sync_stats(
-            [city.banana for city in cities]
-        )
-
-        due_cities: List[Jurisdiction] = []
-        skipped_not_due = 0
-        for city in cities:
-            if not await self._should_sync_city(
-                city, sync_stats.get(city.banana, JurisdictionSyncStats())
-            ):
-                skipped_not_due += 1
-                continue
-            due_cities.append(city)
-
-        if skipped_not_due:
-            logger.info("cities skipped - not due for sync", skipped_count=skipped_not_due)
-
-        return await self._sync_resolved_cities(
-            due_cities,
-            sync_stats=sync_stats,
-            start_time=start_time,
-        )
-
     async def sync_cities(
         self,
         city_bananas: List[str],
@@ -217,30 +180,7 @@ class Fetcher:
                 continue
             cities.append(city)
 
-        return await self._sync_resolved_cities(
-            cities,
-            initial_results=results,
-            start_time=start_time,
-            ranges=ranges,
-        )
-
-    async def _sync_resolved_cities(
-        self,
-        cities: List[Jurisdiction],
-        *,
-        initial_results: Optional[List[SyncResult]] = None,
-        sync_stats: Optional[Dict[str, JurisdictionSyncStats]] = None,
-        start_time: Optional[float] = None,
-        ranges: Optional[Dict[str, DateRange]] = None,
-    ) -> List[SyncResult]:
-        """Run the canonical vendor-parallel path for resolved jurisdictions.
-
-        Both full-sync and explicitly targeted CLI/daemon calls converge here,
-        so target resolution never forces a second round of point lookups.
-        """
-        start_time = start_time if start_time is not None else time.time()
         by_vendor: Dict[str, List[Jurisdiction]] = {}
-        results = list(initial_results or [])
         for city in cities:
             if city.vendor not in VENDOR_ADAPTERS:
                 logger.debug(
@@ -252,10 +192,9 @@ class Fetcher:
                 continue
             by_vendor.setdefault(city.vendor, []).append(city)
 
-        if sync_stats is None:
-            sync_stats = await self.db.jurisdictions.get_city_sync_stats(
-                list(dict.fromkeys(city.banana for city in cities))
-            )
+        sync_stats = await self.db.jurisdictions.get_city_sync_stats(
+            list(dict.fromkeys(city.banana for city in cities))
+        )
 
         total_supported = sum(len(v) for v in by_vendor.values())
         logger.info(
@@ -447,6 +386,10 @@ class Fetcher:
                     error=fetch_result.error,
                     error_type=fetch_result.error_type
                 )
+                if fetch_result.error_type == VendorBotWallError.__name__:
+                    # Surface the bot wall to the retry loop, which must not retry it.
+                    raise VendorBotWallError(fetch_result.error or "bot wall", vendor=vendor,
+                                             city_slug=city.slug)
                 result.status = SyncStatus.FAILED
                 result.error_message = f"Adapter failed: {fetch_result.error}"
                 self.metrics.vendor_requests.labels(vendor=vendor, status='adapter_error').inc()
@@ -577,6 +520,10 @@ class Fetcher:
                 if result.status == SyncStatus.CANCELLED:
                     return result
                 last_error = result.error_message or "Sync failed"
+            except VendorBotWallError as e:
+                # Retrying into a WAF challenge only deepens the block.
+                logger.warning("vendor bot wall, not retrying", city=city.name, vendor=vendor, error=str(e))
+                return SyncResult(city_banana=city.banana, status=SyncStatus.FAILED, error_message=str(e))
             except (
                 VendorError,
                 asyncio.TimeoutError,
@@ -656,37 +603,6 @@ class Fetcher:
                 error=str(e),
             )
         return result
-
-    async def _should_sync_city(
-        self,
-        city: Jurisdiction,
-        stats: Optional[JurisdictionSyncStats] = None,
-    ) -> bool:
-        """Determine if city needs syncing based on activity patterns."""
-        try:
-            if stats is None:
-                stats = (
-                    await self.db.jurisdictions.get_city_sync_stats([city.banana])
-                ).get(city.banana, JurisdictionSyncStats())
-            recent_meetings = stats.recent_meetings
-            last_sync = stats.last_synced_at
-
-            if not last_sync:
-                return True
-
-            hours_since_sync = (datetime.now() - last_sync).total_seconds() / 3600
-
-            # Adaptive scheduling: high activity = 12h, medium = 24h, low = weekly
-            if recent_meetings >= 8:
-                return hours_since_sync >= 12
-            elif recent_meetings >= 4:
-                return hours_since_sync >= 24
-            else:
-                return hours_since_sync >= 168
-
-        except (AttributeError, TypeError) as e:
-            logger.warning("error checking sync schedule", city=city.banana, error=str(e))
-            return True
 
     async def _prioritize_cities(
         self,

@@ -27,16 +27,18 @@ import re
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, cast
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
 
-from config import config, get_logger
+from config import get_logger
 from vendors.adapters.html_attrs import string_list_attr
-from exceptions import VendorHTTPError
+from exceptions import VendorBotWallError, VendorHTTPError
 from pipeline.protocols import MetricsCollector
-from vendors.adapters.base_adapter_async import AsyncBaseAdapter
+from vendors.adapters.base_adapter_async import BOT_CHALLENGE_RE, AsyncBaseAdapter
+from vendors.network_routes import IMPERSONATED_TUNNEL_HOSTS, tunnel_proxy_url
+from vendors.rate_limiter_async import get_rate_limiter
 from vendors.adapters.parsers.municode_parser import parse_html_agenda
 
 logger = get_logger(__name__).bind(component="vendor")
@@ -115,7 +117,8 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         self._discovered_city_code: Optional[str] = None
         self._is_drupal = False
         self._drupal_url: Optional[str] = None
-        self._proxy: Optional[str] = None
+        # Every mode fetches meetings.municode.com agendas, which need the tunnel.
+        self._proxy: Optional[str] = tunnel_proxy_url() or None
         self._curl_session = None
         self._tunnel_down = False
         self._drupal_minutes_cache: Optional[Dict[str, str]] = None
@@ -137,7 +140,6 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             self._drupal_url = slug_config["drupal_url"].rstrip("/")
             self.base_url = "https://meetings.municode.com"
             self._city_code_override = city_code or slug_config.get("city_code") or self.slug.upper()
-            self._proxy = config.RESIDENTIAL_PROXY
         elif slug_config.get("base_url"):
             # Self-hosted API mode: same REST API as subdomain, different domain
             self._is_publish_page = False
@@ -276,10 +278,11 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                 if isinstance(item, dict):
                     self._try_discover_city_code(item)
 
-    # -- Drupal mode: curl_cffi + residential proxy for Cloudflare bypass --
-    # Routes ALL requests to the Drupal domain through the proxy (listing pages,
-    # /media/ PDFs, etc.). Requests to other domains (meetings.municode.com,
-    # mccmeetings.blob) go through normal aiohttp.
+    # -- curl_cffi + residential proxy for Cloudflare-challenged hosts --
+    # Routes requests to the Drupal domain (listing pages, /media/ PDFs) and to
+    # the challenged hosts in network_routes.IMPERSONATED_TUNNEL_HOSTS
+    # (meetings.municode.com's adaHtmlDocument agendas, since 2026-12-08)
+    # through the proxy. Blob storage and everything else stay on aiohttp.
 
     async def _get_curl_session(self):
         """Lazy-init a reusable curl_cffi async session.
@@ -304,6 +307,11 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         """Check if URL is on the Drupal site (needs proxy)."""
         return bool(self._drupal_url and self._drupal_url in url)
 
+    def _needs_impersonation(self, url: str) -> bool:
+        if (urlparse(url).hostname or "").lower() in IMPERSONATED_TUNNEL_HOSTS:
+            return True
+        return self._is_drupal and self._is_drupal_domain(url)
+
     async def _request(self, method: str, url: str, **kwargs):
         """Route Drupal domain requests through residential proxy.
 
@@ -311,7 +319,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         curl_cffi with Chrome TLS fingerprint to bypass Cloudflare.
         Everything else (meetings.municode.com, blob storage) uses normal aiohttp.
         """
-        if not self._is_drupal or not self._is_drupal_domain(url) or not self._proxy:
+        if not self._proxy or not self._needs_impersonation(url):
             return await super()._request(method, url, **kwargs)
 
         if self._tunnel_down:
@@ -321,6 +329,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             )
 
         session = await self._get_curl_session()
+        await get_rate_limiter().wait_tunnel(self.vendor, url)
         start_time = time.time()
 
         try:
@@ -339,7 +348,12 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             )
 
             if resp.status_code >= 400:
-                raise VendorHTTPError(
+                error_cls = (
+                    VendorBotWallError
+                    if BOT_CHALLENGE_RE.search(resp.text[:4000])
+                    else VendorHTTPError
+                )
+                raise error_cls(
                     f"HTTP {resp.status_code}",
                     vendor=self.vendor, status_code=resp.status_code,
                     url=url, city_slug=self.slug,
@@ -451,6 +465,10 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     items_data = None
                     try:
                         items_data = await self._fetch_html_agenda_items(html_url)
+                    except VendorBotWallError:
+                        # A challenged host challenges every item: stop the city
+                        # rather than walk the rest of its meetings into the wall.
+                        raise
                     except Exception as e:
                         logger.debug("HTML agenda fetch failed, trying PDF",
                                      vendor="municode", slug=self.slug, error=str(e))
@@ -715,7 +733,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             logger.warning("failed to parse CalendarDate", vendor="municode", slug=self.slug, calendar_date=calendar_date, error=str(e))
             return None
 
-    async def _fetch_meetings_impl(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_impl(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Fetch meetings from Municode API, PublishPage HTML, or Drupal listing."""
         if self._is_drupal:
             return await self._fetch_drupal_meetings(days_back, days_forward)
@@ -867,6 +885,10 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     items_data = None
                     try:
                         items_data = await self._fetch_html_agenda_items(html_url)
+                    except VendorBotWallError:
+                        # A challenged host challenges every item: stop the city
+                        # rather than walk the rest of its meetings into the wall.
+                        raise
                     except Exception as e:
                         logger.debug("HTML agenda fetch failed, trying PDF",
                                      vendor="municode", slug=self.slug, error=str(e))

@@ -414,44 +414,58 @@ class MatterRepository(BaseRepository):
         summary, topic projections, and processing-verdict metadata are
         invalidated in the same transaction; its stable identity title remains.
         """
+        # Every sync of a meeting re-tracks its matters with values that are
+        # almost always unchanged; compute the new row first and write only
+        # when it differs, so an unchanged resync leaves no dead tuple.
         await conn.execute(
             """
-            UPDATE city_matters
-            SET attachments = $2::jsonb,
-                appearance_count = $3,
-                first_seen = $4,
-                last_seen = $5,
-                metadata = CASE
-                    WHEN $3::int = 0 THEN '{}'::jsonb
-                    WHEN $6::text IS NULL AND $7::text IS NULL THEN metadata
-                    ELSE COALESCE(metadata, '{}'::jsonb)
-                        || CASE WHEN $6::text IS NULL THEN '{}'::jsonb
-                                ELSE jsonb_build_object(
-                                    'attachment_hash', $6::text
-                                ) END
-                        || CASE WHEN $7::text IS NULL THEN '{}'::jsonb
-                                ELSE jsonb_build_object(
-                                    'work_version', $7::text
-                                ) END
-                END,
-                canonical_summary = CASE
-                    WHEN $3::int = 0 THEN NULL
-                    ELSE canonical_summary
-                END,
-                canonical_topics = CASE
-                    WHEN $3::int = 0 THEN NULL
-                    ELSE canonical_topics
-                END,
-                sponsors = CASE
-                    WHEN $3::int = 0 THEN '[]'::jsonb
-                    ELSE $8::jsonb
-                END,
-                title = CASE
-                    WHEN $3::int = 0 THEN title
-                    ELSE $9::text
-                END,
+            UPDATE city_matters cm
+            SET attachments = n.attachments,
+                appearance_count = n.appearance_count,
+                first_seen = n.first_seen,
+                last_seen = n.last_seen,
+                metadata = n.metadata,
+                canonical_summary = n.canonical_summary,
+                canonical_topics = n.canonical_topics,
+                sponsors = n.sponsors,
+                title = n.title,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $1
+            FROM (
+                SELECT id,
+                    $2::jsonb AS attachments,
+                    $3::int AS appearance_count,
+                    $4::timestamp AS first_seen,
+                    $5::timestamp AS last_seen,
+                    CASE
+                        WHEN $3::int = 0 THEN '{}'::jsonb
+                        WHEN $6::text IS NULL AND $7::text IS NULL THEN metadata
+                        ELSE COALESCE(metadata, '{}'::jsonb)
+                            || CASE WHEN $6::text IS NULL THEN '{}'::jsonb
+                                    ELSE jsonb_build_object(
+                                        'attachment_hash', $6::text
+                                    ) END
+                            || CASE WHEN $7::text IS NULL THEN '{}'::jsonb
+                                    ELSE jsonb_build_object(
+                                        'work_version', $7::text
+                                    ) END
+                    END AS metadata,
+                    CASE WHEN $3::int = 0 THEN NULL ELSE canonical_summary END
+                        AS canonical_summary,
+                    CASE WHEN $3::int = 0 THEN NULL ELSE canonical_topics END
+                        AS canonical_topics,
+                    CASE WHEN $3::int = 0 THEN '[]'::jsonb ELSE $8::jsonb END AS sponsors,
+                    CASE WHEN $3::int = 0 THEN title ELSE $9::text END AS title
+                FROM city_matters
+                WHERE id = $1
+            ) n
+            WHERE cm.id = n.id
+              AND (cm.attachments, cm.appearance_count, cm.first_seen, cm.last_seen,
+                   cm.metadata, cm.canonical_summary, cm.canonical_topics, cm.sponsors,
+                   cm.title)
+                  IS DISTINCT FROM
+                  (n.attachments, n.appearance_count, n.first_seen, n.last_seen,
+                   n.metadata, n.canonical_summary, n.canonical_topics, n.sponsors,
+                   n.title)
             """,
             matter_id,
             attachments,
@@ -835,6 +849,9 @@ class MatterRepository(BaseRepository):
                 SET vote_outcome = $1, vote_tally = $2, vote_source = 'api'
                 WHERE matter_id = $3 AND meeting_id = $4 AND item_id = $5
                   AND vote_source IS DISTINCT FROM 'minutes'
+                  -- Re-syncs repeat the same outcome; skip the no-op rewrite.
+                  AND (vote_outcome, vote_tally, vote_source)
+                      IS DISTINCT FROM ($1::text, $2::jsonb, 'api'::text)
                 """,
                 vote_outcome,
                 vote_tally,

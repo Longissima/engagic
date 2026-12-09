@@ -210,10 +210,15 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         controls fail explicitly rather than turning a partial table into coverage.
         Cache parsed years only during archival; normal sync always sees revisions.
         """
-        # Preserve the proven current-year normal sync path. Only historical
-        # ranges (or originals mode) need category/year enumeration.
-        if (not self._originals_only and not getattr(self, '_explicit_range', None)
-                and start_date.year == end_date.year == datetime.now().year):
+        # The AgendaCenter page itself lists each category's whole current year
+        # plus next-year agendas already posted (Maricopa's page carried 8 links
+        # dated 2027 on 2026-12-09), so any window starting this year reads from
+        # it: the normal sync window crossing New Year and pulse's targeted
+        # ranges included. Only a range reaching into a past year (or originals
+        # mode) needs category/year enumeration, about two POSTs per category.
+        # Requiring start and end in the same year sent every December sync
+        # down that path (~80 requests a city) and into per-category HTTP 500s.
+        if not self._originals_only and start_date.year >= datetime.now().year:
             return self._extract_meeting_links(soup, agenda_url)
         categories = {}
         for checkbox in soup.select('input[name="chkCategoryID"]'):
@@ -356,7 +361,7 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         if meeting.get('vendor_id') in self._archive_html:
             meeting['raw_agenda_html'] = self._archive_html.pop(meeting['vendor_id'])
 
-    async def _fetch_meetings_impl(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_impl(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Scrape AgendaCenter HTML and filter meetings by date range."""
         start_date, end_date = self._date_range(days_back, days_forward)
 

@@ -21,7 +21,7 @@ Usage:
     uv run python scripts/backfill_corpus_attachments.py --banana paloaltoCA,sunnyvaleCA --since 2025-09-01 --dry-run
     uv run python scripts/backfill_corpus_attachments.py --banana paloaltoCA,sunnyvaleCA --since 2025-09-01 --concurrency 4
     uv run python scripts/backfill_corpus_attachments.py --state CA --since 2025-09-01 --concurrency 3
-    uv run python scripts/backfill_corpus_attachments.py --lookback-days 14 --forward-days 45 --skip-filtered --limit 2000
+    uv run python scripts/backfill_corpus_attachments.py --sync-window --skip-filtered --limit 2000
 
 The rolling form is what deploy/systemd/engagic-corpus-window runs: new agenda
 items get corpus text whether or not the summarizing processor is running, so
@@ -57,6 +57,7 @@ from scripts.ingest_minutes import (
     failure_error_text,
     record_failure,
 )
+from vendors.adapters.base_adapter_async import SYNC_DAYS_BACK, SYNC_DAYS_FORWARD
 
 logger = get_logger(__name__).bind(component="backfill_corpus_attachments")
 
@@ -403,6 +404,8 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--since", type=parse_date, default=None, help="earliest meeting date (YYYY-MM-DD)")
     parser.add_argument("--until", type=parse_date, default=None, help="latest meeting date, inclusive")
+    parser.add_argument("--sync-window", action="store_true",
+                        help="the window sync re-reads (SYNC_DAYS_BACK/FORWARD around today); the corpus-window timer uses this")
     parser.add_argument("--lookback-days", type=int, default=None,
                         help="rolling window instead of --since/--until: meetings from this many days ago")
     parser.add_argument("--forward-days", type=int, default=None,
@@ -420,6 +423,10 @@ async def main() -> int:
     args = parser.parse_args()
     # The scheduled window is relative so a timer can run it unchanged; the
     # corpus is the only state, so overlapping windows cost one ready check.
+    if args.sync_window:
+        if args.lookback_days is not None or args.forward_days is not None:
+            parser.error("--sync-window replaces --lookback-days/--forward-days")
+        args.lookback_days, args.forward_days = SYNC_DAYS_BACK, SYNC_DAYS_FORWARD
     if args.lookback_days is not None:
         if args.since or args.until:
             parser.error("--lookback-days replaces --since/--until")
@@ -427,7 +434,7 @@ async def main() -> int:
         args.since = today - timedelta(days=args.lookback_days)
         args.until = today + timedelta(days=args.forward_days) if args.forward_days is not None else None
     elif args.since is None:
-        parser.error("--since or --lookback-days is required")
+        parser.error("--since, --lookback-days or --sync-window is required")
     args.bananas = [b.strip() for b in args.banana.split(",") if b.strip()] if args.banana else None
     if min(args.limit, args.concurrency, args.max_failures, args.failure_retry_days, args.progress_every) < 1:
         parser.error("limit, concurrency, max failures, retry days, and progress interval must be positive")

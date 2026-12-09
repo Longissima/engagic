@@ -34,7 +34,7 @@ from vendors.adapters.parsers.router import (
 from vendors.rate_limiter_async import get_rate_limiter
 from vendors.schemas import validate_meeting_output
 from vendors.session_manager_async import AsyncSessionManager
-from exceptions import VendorHTTPError
+from exceptions import VendorBotWallError, VendorHTTPError
 
 logger = get_logger(__name__).bind(component="vendor")
 
@@ -59,6 +59,22 @@ def _get_pdf_link_display_text(page, link_rect) -> str:
                     if text:
                         parts.append(text)
     return " ".join(parts) if parts else ""
+
+
+# The sync window: every sync re-reads this many days around today, so a
+# meeting is re-synced (agenda revisions, late packets, outcomes) until it ages
+# out. Downstream live-window jobs (corpus-window attachment extraction) read
+# these instead of keeping their own numbers.
+SYNC_DAYS_BACK = 28
+SYNC_DAYS_FORWARD = 28
+
+# WAF challenge pages (Cloudflare, Imperva). They arrive as a 403/503 or as a
+# 200 script shell; either way they are not content and must stop the city.
+BOT_CHALLENGE_RE = re.compile(
+    r"_Incapsula_Resource|cf-chl|challenge-platform|Verifying your browser"
+    r"|Request unsuccessful|<title>Just a moment",
+    re.I,
+)
 
 
 @dataclass
@@ -128,8 +144,8 @@ class AsyncBaseAdapter:
 
         logger.info("initialized async adapter", vendor=vendor, city_slug=city_slug)
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        return await AsyncSessionManager.get_session(self.vendor)
+    async def _get_session(self, url: Optional[str] = None) -> aiohttp.ClientSession:
+        return await AsyncSessionManager.get_session(self.vendor, url=url)
 
     # Transient aiohttp errors worth retrying. ClientConnectionError is the
     # umbrella for connection-level failures: ClientOSError (errno 104 etc.),
@@ -153,7 +169,7 @@ class AsyncBaseAdapter:
           limiter already defers)
         Permanent 4xx errors (auth, not-found, bad-request) raise immediately.
         """
-        session = await self._get_session()
+        session = await self._get_session(url)
 
         # Discovery matrices already get retried at the city-sync boundary.
         # Let those callers opt out of multiplying one dead host into three
@@ -216,7 +232,12 @@ class AsyncBaseAdapter:
 
                     error_body = await response.text()
                     self.metrics.vendor_requests.labels(vendor=self.vendor, status=f"http_{response.status}").inc()
-                    err = VendorHTTPError(
+                    error_cls = (
+                        VendorBotWallError
+                        if error_body and BOT_CHALLENGE_RE.search(error_body[:4000])
+                        else VendorHTTPError
+                    )
+                    err = error_cls(
                         f"HTTP {response.status} error",
                         vendor=self.vendor,
                         status_code=response.status,
@@ -238,7 +259,11 @@ class AsyncBaseAdapter:
                     # 5xx are usually transient (server bug, gateway hiccup,
                     # tenant-level throttle that didn't honor Retry-After).
                     # 4xx are application errors -- retrying won't help.
-                    if 500 <= response.status < 600 and attempt < max_attempts - 1:
+                    if (
+                        500 <= response.status < 600
+                        and attempt < max_attempts - 1
+                        and error_cls is not VendorBotWallError
+                    ):
                         last_error = err
                         await self._sleep_backoff(attempt)
                         continue
@@ -1120,7 +1145,7 @@ class AsyncBaseAdapter:
 
         return items
 
-    async def fetch_meetings(self, days_back=28, days_forward=28, *, start=None, end=None, originals_only=False):
+    async def fetch_meetings(self, days_back=SYNC_DAYS_BACK, days_forward=SYNC_DAYS_FORWARD, *, start=None, end=None, originals_only=False):
         """Use the normal sync path with an optional explicit [start, end) range.
 
         Explicit boundaries are naive local calendar dates at midnight.
@@ -1149,7 +1174,7 @@ class AsyncBaseAdapter:
             self._explicit_range = None
             self._originals_only = False
 
-    async def _fetch_validated_meetings(self, days_back: int = 28, days_forward: int = 28) -> FetchResult:
+    async def _fetch_validated_meetings(self, days_back: int, days_forward: int) -> FetchResult:
         """Fetch meetings, validate, return FetchResult.
 
         Returns FetchResult with success=True for valid results (even if empty).

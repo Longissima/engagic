@@ -85,8 +85,8 @@ async def force_sync_city(banana: str, is_admin: bool = Depends(verify_admin_tok
         "success": False,
         "banana": banana,
         "message": "Background processing runs as separate service. Use daemon directly:",
-        "command": f"cd /opt/engagic && uv run python -m pipeline.conductor --sync-city {banana}",
-        "alternative": "systemctl status engagic-daemon",
+        "command": f"cd /opt/engagic && ./run.sh sync {banana}",
+        "alternative": "systemctl status engagic-pulse engagic-sweep",
     }
 
 
@@ -104,7 +104,7 @@ async def force_process_meeting(
         "packet_url": request.packet_url,
         "message": "Background processing runs as separate service. Use daemon directly:",
         "command": f"cd /opt/engagic && uv run python -m pipeline.conductor --process-url {request.packet_url}",
-        "alternative": "systemctl status engagic-daemon",
+        "alternative": "systemctl status engagic-processor",
     }
 
 

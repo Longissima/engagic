@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from config import get_logger
+from vendors.network_routes import routes_via_tunnel
 
 logger = get_logger(__name__).bind(component="vendor")
 
@@ -91,6 +92,17 @@ PER_HOST_SLOTS: Dict[str, int] = {
 OBJECT_STORAGE_SUFFIXES = (".blob.core.windows.net", ".amazonaws.com", ".cloudfront.net")
 OBJECT_STORAGE_SLOTS = 32
 
+# Hosts reached through the residential tunnel (vendors.network_routes): the
+# tunnel exits through a home connection, and the network on the far side
+# already blocked the VPS once, plausibly for crawl volume. CivicPlus's own
+# guidance (2026-10-30) sizes a per-visitor limit at 10 requests a minute per
+# page, and its block covered every range it hosts, so count both per host and
+# across the whole tunnel (one exit address): under 10/min per host, ~30/min in
+# total, which covers ~400 jurisdictions on pulse plus the weekly safety net.
+TUNNEL_DELAY = 7.0
+TUNNEL_GLOBAL_DELAY = 2.0
+TUNNEL_CONNECTIONS = 4
+
 
 def _slot_pool(vendor: str, url: Optional[str]) -> Tuple[str, int]:
     """Return the slot-table key and slot count for a request."""
@@ -121,6 +133,9 @@ class AsyncRateLimiter:
     async def wait_if_needed(self, vendor: str, url: Optional[str] = None):
         min_delay = DELAYS.get(vendor, DELAYS["unknown"])
         pool, n_slots = _slot_pool(vendor, url)
+        if url and await routes_via_tunnel(url):
+            await self.wait_tunnel(vendor, url)
+            return
         # Jitter scales with delay: 0-1s of jitter on a 0.3s delay would
         # dominate; cap jitter at half the configured delay so high-throughput
         # API vendors actually pace at their configured rate.
@@ -154,6 +169,30 @@ class AsyncRateLimiter:
                 pool=pool,
                 sleep_seconds=round(sleep_time, 1),
                 slots=n_slots,
+            )
+            await asyncio.sleep(sleep_time)
+
+    async def wait_tunnel(self, vendor: str, url: str) -> None:
+        """Reserve the host slot and the tunnel-wide slot together; fire when
+        both allow it."""
+        host_pool = f"tunnel@{urlparse(url).netloc.lower()}"
+        jitter = random.uniform(0, 2)
+        async with self._lock:
+            now = time.time()
+            host_slots = self._slot_times[host_pool] or [0.0]
+            all_slots = self._slot_times["tunnel@*"] or [0.0]
+            fire_at = max(
+                now,
+                host_slots[0] + TUNNEL_DELAY,
+                all_slots[0] + TUNNEL_GLOBAL_DELAY,
+            ) + jitter
+            self._slot_times[host_pool] = [fire_at]
+            self._slot_times["tunnel@*"] = [fire_at]
+            sleep_time = fire_at - now
+        if sleep_time > 0.05:
+            (logger.info if sleep_time >= 60 else logger.debug)(
+                "tunnel rate limit", vendor=vendor, pool=host_pool,
+                sleep_seconds=round(sleep_time, 1),
             )
             await asyncio.sleep(sleep_time)
 

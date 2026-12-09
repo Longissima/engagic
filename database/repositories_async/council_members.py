@@ -110,22 +110,28 @@ class CouncilMemberRepository(BaseRepository):
             """,
             ordered_ids,
         )
+        # Every sync of a meeting recounts its members; the counts are almost
+        # always already right, so only rows whose counts moved are written.
         await conn.execute(
             f"""
+            WITH counted AS (
+                SELECT cm.id,
+                       (SELECT COUNT(*)::int FROM sponsorships s
+                        WHERE s.council_member_id = cm.id) AS sponsorship_count,
+                       (SELECT COUNT(*)::int FROM votes v
+                        WHERE v.council_member_id = cm.id
+                          AND {MINUTES_PREFERRED_VOTE}) AS vote_count
+                FROM council_members cm
+                WHERE cm.id = ANY($1::text[])
+            )
             UPDATE council_members cm
-            SET sponsorship_count = (
-                    SELECT COUNT(*)::int
-                    FROM sponsorships s
-                    WHERE s.council_member_id = cm.id
-                ),
-                vote_count = (
-                    SELECT COUNT(*)::int
-                    FROM votes v
-                    WHERE v.council_member_id = cm.id
-                      AND {MINUTES_PREFERRED_VOTE}
-                ),
+            SET sponsorship_count = counted.sponsorship_count,
+                vote_count = counted.vote_count,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE cm.id = ANY($1::text[])
+            FROM counted
+            WHERE cm.id = counted.id
+              AND (cm.sponsorship_count, cm.vote_count)
+                  IS DISTINCT FROM (counted.sponsorship_count, counted.vote_count)
             """,
             ordered_ids,
         )

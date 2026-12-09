@@ -16,10 +16,12 @@ import asyncio
 import os
 import ssl
 import aiohttp
+from aiohttp_socks import ProxyConnector
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from config import config, get_logger
-from vendors.rate_limiter_async import PER_HOST_SLOTS, SLOTS
+from vendors.network_routes import routes_via_tunnel
+from vendors.rate_limiter_async import PER_HOST_SLOTS, SLOTS, TUNNEL_CONNECTIONS
 
 logger = get_logger(__name__).bind(component="vendor")
 
@@ -81,13 +83,18 @@ class AsyncSessionManager:
     _FOREIGN_CLOSE_TIMEOUT_SECONDS = 10
 
     @classmethod
-    async def get_session(cls, vendor: str, timeout_total: int = 30) -> aiohttp.ClientSession:
+    async def get_session(
+        cls, vendor: str, timeout_total: int = 30, *, url: Optional[str] = None
+    ) -> aiohttp.ClientSession:
         """
         Get or create aiohttp session for vendor.
 
         Args:
             vendor: Vendor name (e.g., "legistar", "primegov", "granicus")
             timeout_total: Total timeout in seconds (default: 30s)
+            url: The request's URL. When its host sits on a network that
+                blocks the VPS (vendors.network_routes), the vendor's
+                tunneled session is returned instead of the direct one.
 
         Returns:
             Shared aiohttp.ClientSession for vendor
@@ -95,7 +102,9 @@ class AsyncSessionManager:
         if cls._closed:
             raise RuntimeError("AsyncSessionManager has been closed")
 
-        if vendor not in cls._sessions or cls._sessions[vendor].closed:
+        tunneled = bool(url) and await routes_via_tunnel(url)
+        key = f"{vendor}+tunnel" if tunneled else vendor
+        if key not in cls._sessions or cls._sessions[key].closed:
             # Create new session with connection pooling
             timeout = aiohttp.ClientTimeout(
                 total=timeout_total,
@@ -118,7 +127,19 @@ class AsyncSessionManager:
             }
             if vendor in _VENDORS_NEEDING_CA_SUPPLEMENT:
                 connector_kwargs["ssl"] = _ca_supplemented_context()
-            connector = aiohttp.TCPConnector(**connector_kwargs)
+            if tunneled:
+                # Home bandwidth: a few connections in total, one per host.
+                connector = ProxyConnector.from_url(
+                    config.RESIDENTIAL_PROXY,
+                    rdns=True,
+                    limit=TUNNEL_CONNECTIONS,
+                    limit_per_host=1,
+                    ttl_dns_cache=300,
+                    enable_cleanup_closed=True,
+                    **({"ssl": connector_kwargs["ssl"]} if "ssl" in connector_kwargs else {}),
+                )
+            else:
+                connector = aiohttp.TCPConnector(**connector_kwargs)
 
             # Browser-like headers to avoid bot detection.
             #
@@ -139,7 +160,7 @@ class AsyncSessionManager:
                 "Connection": "keep-alive"
             }
 
-            cls._sessions[vendor] = aiohttp.ClientSession(
+            cls._sessions[key] = aiohttp.ClientSession(
                 timeout=timeout,
                 connector=connector,
                 headers=headers,
@@ -153,7 +174,7 @@ class AsyncSessionManager:
                 timeout_seconds=timeout_total
             )
 
-        return cls._sessions[vendor]
+        return cls._sessions[key]
 
     @classmethod
     def register_closer(cls, closer: Callable[[], Awaitable[None]]) -> None:
@@ -213,12 +234,11 @@ class AsyncSessionManager:
         Args:
             vendor: Vendor name to close session for
         """
-        if vendor in cls._sessions:
-            session = cls._sessions[vendor]
-            if not session.closed:
+        for key in (vendor, f"{vendor}+tunnel"):
+            session = cls._sessions.pop(key, None)
+            if session is not None and not session.closed:
                 await session.close()
-                logger.debug("closed async session", vendor=vendor)
-            del cls._sessions[vendor]
+                logger.debug("closed async session", vendor=key)
 
     @classmethod
     def get_stats(cls) -> Dict[str, Any]:

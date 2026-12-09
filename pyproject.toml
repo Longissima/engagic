@@ -60,10 +60,10 @@ dependencies = [
     "python-pptx>=1.0.2",
     "openpyxl>=3.1.5",
     "anthropic>=2.3.0",
+    "aiohttp-socks>=0.12.0",
 ]
 
 [project.scripts]
-engagic-daemon = "pipeline.conductor:main"
 engagic-conductor = "pipeline.conductor:main"
 
 [project.optional-dependencies]

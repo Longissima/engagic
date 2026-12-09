@@ -248,7 +248,7 @@ async def health_check(db: Database = Depends(get_db)):
     health_status["checks"]["background_processor"] = {
         "status": "separate_service",
         "note": "Background processing runs as independent daemon",
-        "check_command": "systemctl status engagic-daemon",
+        "check_command": "systemctl status engagic-processor",
     }
 
     # Set overall status based on critical services
@@ -273,7 +273,7 @@ async def get_stats(db: Database = Depends(get_db)):
             "summary_rate": stats.get("summary_rate", "0%"),
             "background_processing": {
                 "service_status": "separate_daemon",
-                "note": "Check daemon status: systemctl status engagic-daemon",
+                "note": "Check processor status: systemctl status engagic-processor",
             },
         }
     except Exception as e:

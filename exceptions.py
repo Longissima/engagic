@@ -219,6 +219,15 @@ class VendorHTTPError(VendorError):
         return self.status_code >= 500
 
 
+
+class VendorBotWallError(VendorHTTPError):
+    """A WAF answered with a challenge page (Cloudflare, Imperva) instead of content.
+
+    An account-class failure, never retried: once a WAF challenges, every
+    further request deepens the block. The city fails and the sweep's backoff
+    spaces out the next attempt.
+    """
+
 class VendorParsingError(VendorError):
     """Failed to parse vendor HTML/JSON
 

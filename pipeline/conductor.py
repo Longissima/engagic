@@ -13,7 +13,7 @@ Pure async architecture - no threading, uses asyncio.create_task()
 import asyncio
 import logging
 import signal
-import sys
+import time
 from contextlib import contextmanager
 from typing import Dict, Any, Optional, List, AsyncGenerator, Iterable, cast
 
@@ -24,6 +24,7 @@ from pipeline.fetcher import DateRange, Fetcher, SyncResult, SyncStatus
 from pipeline.models import MatterJob, MeetingJob
 from pipeline.processor import Processor
 from pipeline.pulse import PULSE_VENDORS, PulseWatcher
+from pipeline.sweep import Sweeper
 from pipeline.protocols import MetricsCollector
 from pipeline.click_types import BANANA
 
@@ -32,8 +33,11 @@ from config import get_logger
 logger = get_logger(__name__).bind(component="engagic")
 
 # Shutdown polling interval (seconds)
-SHUTDOWN_POLL_INTERVAL = 1
 PROCESSOR_RESTART_DELAY_SECONDS = 10
+# Daemons (pulse, sweep) finish a sync cycle every few minutes per lane; one
+# ANALYZE per process per window keeps the planner current without running
+# it after every small batch.
+ANALYZE_MIN_INTERVAL_SECONDS = 600
 PROCESSOR_ANALYZER_ERROR = (
     "Analyzer not available; use the fetcher command for sync-only service"
 )
@@ -42,34 +46,14 @@ OOM_PROTECTED_COMMANDS = frozenset(
         "sync",
         "process",
         "sync-and-process",
-        "full-sync",
-        "sync-watchlist",
         "process-watchlist",
-        "fetcher",
         "extract-text",
         "preview-items",
-        "daemon",
         "processor",
         "pulse",
+        "sweep",
     }
 )
-
-
-async def _await_daemon_tasks(*tasks: asyncio.Task[Any]) -> None:
-    """Await sibling daemon loops and preserve the first terminal failure.
-
-    ``asyncio.gather`` returns as soon as one child raises but leaves its
-    siblings running. Cancel and drain every sibling before propagating the
-    original exception so cleanup is complete and the service exits nonzero.
-    """
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
 
 
 async def get_sync_status_snapshot(
@@ -181,6 +165,7 @@ class Conductor:
         # Use asyncio.Event for proper async-safe shutdown signaling
         self._shutdown_event = asyncio.Event()
         self._running = False
+        self._analyzed_at = float("-inf")
 
         # Initialize fetcher and processor with database and metrics
         self.fetcher = Fetcher(db=db, metrics=metrics)
@@ -328,16 +313,16 @@ class Conductor:
 
     async def run_sync_cycle(
         self,
-        city_bananas: Optional[List[str]],
+        city_bananas: List[str],
         *,
         command: str,
         ranges: Optional[Dict[str, DateRange]] = None,
     ) -> List[SyncResult]:
-        """Run one canonical sync cycle for either CLI or daemon."""
+        """Run one canonical sync cycle for the CLI, pulse, or the sweep."""
         run = await self.db.pipeline_lifecycle.start_run(
             command,
             targets=city_bananas,
-            metadata={"scope": "all" if city_bananas is None else "targets"},
+            metadata={"scope": "targets"},
         )
         run_id = int(run["id"])
         # From this point every failure path must finish the run, or the row
@@ -351,19 +336,19 @@ class Conductor:
                 attempt_id=None,
                 run_id=run_id,
                 stage="sync.cycle",
-                metrics={"target_count": len(city_bananas or [])},
+                metrics={"target_count": len(city_bananas)},
             )
             heartbeat = asyncio.create_task(self._heartbeat_run(run_id))
-            results = (
-                await self.fetcher.sync_all()
-                if city_bananas is None
-                else await self.fetcher.sync_cities(city_bananas, ranges=ranges)
-            )
+            results = await self.fetcher.sync_cities(city_bananas, ranges=ranges)
             outbox_published = await self.processor.publish_due_outbox(city_bananas)
             # Refresh planner statistics while the load is fresh. Autovacuum is
             # reactive and lags a bulk insert, so without this every reader plans
             # against pre-sync row counts until it catches up.
-            if any(result.items_stored for result in results):
+            if (
+                any(result.items_stored for result in results)
+                and time.monotonic() - self._analyzed_at >= ANALYZE_MIN_INTERVAL_SECONDS
+            ):
+                self._analyzed_at = time.monotonic()
                 await self.db.refresh_planner_statistics()
             succeeded = sum(result.status is SyncStatus.COMPLETED for result in results)
             failed = sum(result.status is SyncStatus.FAILED for result in results)
@@ -715,7 +700,7 @@ async def _partition_known_jurisdictions(
 
 
 def main():
-    """Entry point for engagic-conductor and engagic-daemon CLI"""
+    """Entry point for the engagic-conductor CLI"""
     import click
     import json
 
@@ -877,22 +862,6 @@ def main():
             f"{results['items_new']} new items"
         )
 
-    @cli.command("full-sync")
-    def full_sync():
-        """Run full sync once"""
-        async def run():
-            db = await Database.create()
-            try:
-                async with Conductor(db) as conductor:
-                    return await conductor.run_sync_cycle(
-                        None, command="full-sync-cli"
-                    )
-            finally:
-                await db.close()
-
-        results = asyncio.run(run())
-        click.echo(f"Full sync complete: {len(results)} cities processed")
-
     @cli.command("preview-watchlist")
     def preview_watchlist():
         """Show cities that users are watching (no sync or processing)
@@ -937,62 +906,6 @@ def main():
                     click.echo(f"  {city['banana']} - {city['name']}, {city['state']}")
             if result["unknown"]:
                 click.echo(f"\nUnknown (need setup): {', '.join(result['unknown'])}")
-
-    @cli.command("sync-watchlist")
-    def sync_watchlist():
-        """Sync and process cities that users are watching
-
-        Queries userland for cities with active alert subscriptions.
-        These are cities users explicitly requested - they get priority.
-        """
-        async def run():
-            db = await Database.create()
-            try:
-                # Get demanded cities from userland
-                demanded = await db.userland.get_demanded_cities()
-                if not demanded:
-                    return {"message": "No cities in user watchlists", "cities": []}
-
-                # Filter to cities that exist in our database
-                valid_cities, unknown_cities, _ = (
-                    await _partition_known_jurisdictions(db, demanded)
-                )
-
-                if unknown_cities:
-                    click.echo(f"Unknown cities (need manual setup): {', '.join(unknown_cities)}")
-                    # Record unknown cities for tracking
-                    for banana in unknown_cities:
-                        await db.userland.record_city_request(banana)
-
-                if not valid_cities:
-                    return {"message": "No valid cities to sync", "cities": []}
-
-                click.echo(f"Syncing {len(valid_cities)} watchlist cities: {', '.join(valid_cities)}")
-
-                # Sync and process, streaming results
-                totals = {"processed": 0, "items_new": 0}
-                async with Conductor(db) as conductor:
-                    async for result in conductor.sync_and_process_cities(valid_cities):
-                        if result.get("phase") == "sync_complete":
-                            logger.info("sync complete", meetings_found=result.get("total_meetings_found", 0))
-                        elif result.get("phase") == "batch_complete":
-                            totals["processed"] += result.get("batch_processed", 0)
-                        elif result.get("city_banana"):
-                            totals["processed"] += result.get("processed", 0)
-                            totals["items_new"] += result.get("items_new", 0)
-                return {
-                    "cities_synced": len(valid_cities),
-                    "unknown_cities": unknown_cities,
-                    "totals": totals
-                }
-            finally:
-                await db.close()
-
-        results = asyncio.run(run())
-        if "message" in results:
-            click.echo(results["message"])
-        else:
-            click.echo(f"Watchlist sync complete: {results['cities_synced']} cities, {results['totals']['items_new']} new items")
 
     @cli.command("process-watchlist")
     def process_watchlist():
@@ -1082,61 +995,6 @@ def main():
         sync_status = asyncio.run(run())
         click.echo(json.dumps(sync_status, indent=2, default=str))
 
-    @cli.command("fetcher")
-    def fetcher():
-        """Run as fetcher service (auto sync only, no processing)"""
-        async def run():
-            db = await Database.create()
-            try:
-                conductor = Conductor(db)
-
-                def signal_handler(signum, frame):
-                    sig_name = "SIGTERM" if signum == signal.SIGTERM else "SIGINT"
-                    logger.info("received signal - graceful shutdown", signal=sig_name)
-                    conductor.is_running = False
-                    conductor.fetcher.is_running = False
-                    logger.info("shutdown complete")
-                    sys.exit(0)
-
-                signal.signal(signal.SIGTERM, signal_handler)
-                signal.signal(signal.SIGINT, signal_handler)
-
-                logger.info("starting fetcher service (sync only, no processing)")
-                logger.info("sync interval: 24 hours")
-
-                conductor.is_running = True
-                conductor.fetcher.is_running = True
-
-                while conductor.is_running:
-                    try:
-                        logger.info("starting city sync cycle")
-                        results = await conductor.run_sync_cycle(
-                            None, command="fetcher-daemon"
-                        )
-
-                        succeeded = len([r for r in results if r.status == SyncStatus.COMPLETED])
-                        failed = len([r for r in results if r.status == SyncStatus.FAILED])
-                        logger.info("sync cycle complete", succeeded=succeeded, failed=failed)
-
-                        logger.info("sleeping for 24 hours until next sync")
-                        for _ in range(24 * 60 * 60):
-                            if not conductor.is_running:
-                                break
-                            await asyncio.sleep(SHUTDOWN_POLL_INTERVAL)
-
-                    except Exception as e:  # Intentionally broad: daemon resilience
-                        logger.error("sync loop error", error=str(e), error_type=type(e).__name__)
-                        logger.info("sleeping for 2 hours after error")
-                        for _ in range(2 * 60 * 60):
-                            if not conductor.is_running:
-                                break
-                            await asyncio.sleep(SHUTDOWN_POLL_INTERVAL)
-            finally:
-                await conductor.close()
-                await db.close()
-
-        asyncio.run(run())
-
     @cli.command("pulse")
     @click.option("--once", is_flag=True, help="One probe cycle plus one sync drain, then exit.")
     @click.option("--no-sync", is_flag=True, help="Probe only; changed jurisdictions stay marked dirty.")
@@ -1158,7 +1016,7 @@ def main():
                 )
                 if once:
                     counts = await watcher.run_probe_cycle()
-                    synced = 0 if no_sync else await watcher.drain_dirty()
+                    synced = 0 if no_sync else await watcher.drain_all()
                     return {"probes": counts, "synced": synced}
 
                 def stop():
@@ -1180,6 +1038,36 @@ def main():
         result = asyncio.run(run())
         if result is not None:
             click.echo(json.dumps(result, indent=2))
+
+    @cli.command("sweep")
+    @click.option("--vendor", "vendors", multiple=True,
+                  help="Restrict the sweep to these vendors (repeatable).")
+    def sweep(vendors):
+        """Continuously re-sync every active jurisdiction, stalest first. No summaries."""
+        async def run():
+            db = await Database.create()
+            conductor = Conductor(db)
+            try:
+                conductor.is_running = True
+                conductor.fetcher.is_running = True
+                sweeper = Sweeper(db, conductor)
+
+                def stop():
+                    logger.info("sweep shutdown requested")
+                    sweeper.shutdown.set()
+                    conductor.is_running = False
+                    conductor.fetcher.is_running = False
+
+                loop = asyncio.get_running_loop()
+                loop.add_signal_handler(signal.SIGTERM, stop)
+                loop.add_signal_handler(signal.SIGINT, stop)
+                logger.info("starting sweep", vendors=sorted(vendors) or "all")
+                await sweeper.run_forever(frozenset(vendors) or None)
+            finally:
+                await conductor.close()
+                await db.close()
+
+        asyncio.run(run())
 
     @cli.command("preview-queue")
     @click.argument("banana", type=BANANA, required=False)
@@ -1219,87 +1107,6 @@ def main():
 
         result = asyncio.run(run())
         click.echo(json.dumps(result, indent=2))
-
-    @cli.command("daemon")
-    def daemon():
-        """Run as combined daemon (sync + processing)
-
-        Pure async architecture using asyncio.create_task() for concurrent loops.
-        Shares single event loop and connection pool.
-        """
-        async def run():
-
-            db = await Database.create()
-            try:
-                conductor = Conductor(db)
-
-                def signal_handler(signum, frame):
-                    sig_name = "SIGTERM" if signum == signal.SIGTERM else "SIGINT"
-                    logger.info("received signal - graceful shutdown", signal=sig_name)
-                    conductor.is_running = False
-                    conductor.fetcher.is_running = False
-                    conductor.processor.is_running = False
-                    logger.info("shutdown initiated")
-
-                signal.signal(signal.SIGTERM, signal_handler)
-                signal.signal(signal.SIGINT, signal_handler)
-
-                logger.info("starting combined daemon (sync + processing)")
-                logger.info("sync interval: 24 hours")
-
-                conductor.is_running = True
-                conductor.fetcher.is_running = True
-                conductor.processor.is_running = True
-
-                # Define sync loop as async task
-                async def sync_task():
-                    """Sync loop - runs every 24 hours"""
-                    while conductor.is_running:
-                        try:
-                            logger.info("starting city sync cycle")
-                            results = await conductor.run_sync_cycle(
-                                None, command="sync-daemon"
-                            )
-
-                            succeeded = len([r for r in results if r.status == SyncStatus.COMPLETED])
-                            failed = len([r for r in results if r.status == SyncStatus.FAILED])
-                            logger.info("sync cycle complete", succeeded=succeeded, failed=failed)
-
-                            logger.info("sleeping for 24 hours until next sync")
-                            for _ in range(24 * 60 * 60):
-                                if not conductor.is_running:
-                                    break
-                                await asyncio.sleep(SHUTDOWN_POLL_INTERVAL)
-
-                        except Exception as e:  # Intentionally broad: daemon resilience
-                            logger.error("sync loop error", error=str(e), error_type=type(e).__name__)
-                            logger.info("sleeping for 2 hours after error")
-                            for _ in range(2 * 60 * 60):
-                                if not conductor.is_running:
-                                    break
-                                await asyncio.sleep(SHUTDOWN_POLL_INTERVAL)
-
-                # Define processing loop as async task
-                async def processing_task():
-                    """Processing loop - continuously processes queue"""
-                    await conductor.run_processing_daemon()
-
-                # Run both tasks concurrently (single event loop, shared connection pool)
-                sync_loop = asyncio.create_task(sync_task())
-                processing_loop = asyncio.create_task(processing_task())
-
-                # A terminal task failure must stop the whole service. The
-                # shared boundary drains the sibling before preserving the
-                # original exception for a nonzero process exit.
-                await _await_daemon_tasks(sync_loop, processing_loop)
-
-                logger.info("shutdown complete")
-
-            finally:
-                await conductor.close()
-                await db.close()
-
-        asyncio.run(run())
 
     @cli.command("processor")
     def processor():
