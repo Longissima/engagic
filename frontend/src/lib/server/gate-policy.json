@@ -59,6 +59,7 @@
 				"^/(bonds|infrastructure|land-use|public-sector|accountability)(/[a-z-]+)?/?$",
 				"^/feed/",
 				"^/pricing/?$",
+				"^/welcome/?$",
 				"^/account/?$",
 				"^/search/?$"
 			]
