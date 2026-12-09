@@ -849,11 +849,10 @@ CREATE INDEX IF NOT EXISTS idx_meeting_topics_meeting ON meeting_topics(meeting_
 
 -- Items
 CREATE INDEX IF NOT EXISTS idx_items_matter_file ON items(matter_file) WHERE matter_file IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_items_matter_id ON items(matter_id) WHERE matter_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_items_meeting_id ON items(meeting_id);
 CREATE INDEX IF NOT EXISTS idx_items_matter_meeting ON items(matter_id, meeting_id) WHERE matter_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_meeting_summarized ON items(meeting_id) WHERE summary IS NOT NULL;  -- For stats query: meetings with summarized items
 CREATE INDEX IF NOT EXISTS idx_items_summarized_meeting_matter ON items(meeting_id) INCLUDE (matter_id) WHERE summary IS NOT NULL AND summary <> '';  -- Covering index for per-jurisdiction coverage counts (migration 070)
+CREATE INDEX IF NOT EXISTS idx_items_created_at_id_unfiltered ON items(created_at, id) WHERE filter_reason IS NULL;  -- Incremental arrival cursor for motioncount-v3-wire (migration 071)
 CREATE INDEX IF NOT EXISTS idx_items_filter_reason ON items(filter_reason) WHERE filter_reason IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_summary_updated_id ON items(summary_updated_at, id);  -- Stable cursor for Motioncount incremental summary discovery
 
@@ -862,7 +861,6 @@ CREATE INDEX IF NOT EXISTS idx_item_topics_topic ON item_topics(topic);
 CREATE INDEX IF NOT EXISTS idx_item_topics_item ON item_topics(item_id);
 
 -- City Matters
-CREATE INDEX IF NOT EXISTS idx_city_matters_banana ON city_matters(banana);
 CREATE INDEX IF NOT EXISTS idx_city_matters_matter_file ON city_matters(matter_file);
 CREATE INDEX IF NOT EXISTS idx_city_matters_status ON city_matters(status);
 CREATE INDEX IF NOT EXISTS idx_city_matters_banana_file ON city_matters(banana, matter_file) WHERE matter_file IS NOT NULL;  -- Composite for matter lookup

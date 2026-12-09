@@ -27,4 +27,6 @@ EnvironmentFile=-/opt/engagic/.llm_secrets
 LimitNOFILE=65536
 MemoryHigh=1200M
 MemoryMax=1600M
+CPUWeight=20
+IOWeight=20
 TimeoutStartSec=3h
