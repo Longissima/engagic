@@ -21,6 +21,13 @@ EnvironmentFile=-/opt/engagic/.llm_secrets
 LimitNOFILE=65536
 MemoryHigh=2500M
 MemoryMax=3G
+# Background ingestion yields to the API and Postgres under contention (weight
+# 20 vs the default 100) and still takes the whole box when it is idle. Pulse
+# and sweep chunk and OCR PDFs inline; with every vendor lane busy they held
+# the 3 cores and pushed motioncount /api/find and /api/desk to 3-10s
+# (2026-12-09).
+CPUWeight=20
+IOWeight=20
 Nice=5
 
 [Install]

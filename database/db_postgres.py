@@ -150,11 +150,19 @@ class Database:
             # the pool's reset-on-release runs -> "another operation is in progress",
             # and that poisoned connection then stalls pool.close(). Guard genuinely
             # stuck statements with a Postgres-side statement_timeout instead.
+            # The server ends sessions idle for 5 minutes (postgresql.conf
+            # idle_session_timeout = 300000, to reclaim backend memory), the
+            # same as asyncpg's default max_inactive_connection_lifetime. A pool
+            # connection idle for just under 300s was then handed out already
+            # closed: "connection was closed in the middle of operation" on a
+            # slow sweep lane's next query (9 times in 3 days, 2026-12-09).
+            # Retiring idle connections a minute earlier closes the race.
             pool = await asyncpg.create_pool(
                 dsn,
                 min_size=min_size,
                 max_size=max_size,
                 init=init_connection,
+                max_inactive_connection_lifetime=240,
             )
             if require_current_schema:
                 try:

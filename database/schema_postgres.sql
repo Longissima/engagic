@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS meetings (
     agenda_sources JSONB,  -- [{type, url, label}] for multi-agenda provenance (PrimeGov)
     packet_url TEXT,
     minutes_url TEXT,  -- Minutes doc/page; published post-meeting, fills in on resync (migration 026)
+    listing_fingerprint TEXT,  -- Listing state a clean sync stored; matching listings skip enrichment (migration 069)
     summary TEXT,
     summary_updated_at TIMESTAMP,
     participation JSONB,  -- Complex structure: {email, phone, zoom}, keep as JSONB

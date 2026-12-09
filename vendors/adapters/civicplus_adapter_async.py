@@ -39,6 +39,7 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
 
     MINUTES_DISCOVERY_SUPPORTED = True
     ORIGINALS_ARCHIVE_SUPPORTED = True
+    LISTING_FINGERPRINT_VERSION = "1"
 
     def __init__(self, city_slug: str, metrics: Optional[MetricsCollector] = None):
         super().__init__(city_slug, vendor="civicplus", metrics=metrics)
@@ -438,13 +439,19 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                     for _ in range(min(3, len(deduped))):
                         group.create_task(select_worker())
             elif not self._minutes_discovery_only:
-                pdf_tasks = [
-                    self._try_parse_packet_items(meeting)
-                    for meeting in deduped
+                for meeting in deduped:
+                    if self.listing_unchanged(meeting):
+                        meeting["listing_unchanged"] = True
+                to_enrich = [
+                    meeting for meeting in deduped
                     if meeting.get("packet_url") and not meeting.get("items")
+                    and not meeting.get("listing_unchanged")
                 ]
-                if pdf_tasks:
-                    await self._bounded_gather(pdf_tasks, max_concurrent=4, return_exceptions=True)
+                if to_enrich:
+                    outcomes = await self._bounded_gather(
+                        [self._try_parse_packet_items(meeting) for meeting in to_enrich],
+                        max_concurrent=4, return_exceptions=True)
+                    self.settle_listing_fingerprints(to_enrich, outcomes)
 
             logger.info(
                 "filtered meetings in date range",
@@ -453,6 +460,7 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                 count=len(deduped),
                 before_dedupe=len(results),
                 with_items=sum(1 for m in deduped if m.get("items")),
+                unchanged=sum(1 for m in deduped if m.get("listing_unchanged")),
                 start_date=str(start_date.date()),
                 end_date=str(end_date.date())
             )
@@ -644,6 +652,18 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                     entry = {"url": absolute_url, "title": text}
                     if body_name:
                         entry["body_name"] = body_name
+                    # The same content pulse's CivicPlus signal fingerprints:
+                    # the heading's "Posted <time>" stamp moves on a repost and
+                    # the row's links move when a packet or minutes land. Row
+                    # and anchor ids are left out; they vary between renders.
+                    heading_tag = td.find(["h3", "h4"])
+                    fingerprint = self.listing_fingerprint(
+                        re.sub(r"\s+", " ", heading_tag.get_text(" ", strip=True)) if heading_tag else "",
+                        body_name or "", text,
+                        *sorted({a["href"] for a in row.find_all("a", href=True)}),
+                    )
+                    if fingerprint:
+                        entry["listing_fingerprint"] = fingerprint
                     # The same row pairs the agenda with its minutes document
                     # (posted after the meeting); ViewFile/Minutes serves the PDF
                     minutes_link = row.find(
@@ -757,6 +777,9 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         minutes_url = link_data.get("minutes_url")
         if minutes_url:
             result["minutes_url"] = minutes_url
+
+        if link_data.get("listing_fingerprint"):
+            result["listing_fingerprint"] = link_data["listing_fingerprint"]
 
         return result
 
@@ -1104,8 +1127,11 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
             return items
 
         except Exception as e:
-            if self._originals_only and not (isinstance(e, VendorHTTPError) and e.status_code in {400, 404, 410}):
+            settled = isinstance(e, VendorHTTPError) and e.status_code in {400, 404, 410}
+            if self._originals_only and not settled:
                 raise
+            if not settled and vendor_id:
+                self._enrichment_gaps.add(str(vendor_id))
             logger.debug(
                 "html agenda parse failed",
                 vendor="civicplus",

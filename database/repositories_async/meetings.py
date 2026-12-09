@@ -1,7 +1,7 @@
 """Async MeetingRepository for meeting operations."""
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from asyncpg import Connection
 
@@ -165,6 +165,28 @@ class MeetingRepository(BaseRepository):
                 "SELECT 1 FROM meetings WHERE banana = $1 LIMIT 1",
                 banana,
             )
+        )
+
+    async def listing_fingerprints(self, banana: str) -> frozenset:
+        """Listing fingerprints of this jurisdiction's meetings stored by a
+        clean sync (migration 069); the adapter skips enrichment for these."""
+        rows = await self._fetch(
+            "SELECT listing_fingerprint FROM meetings WHERE banana = $1 AND listing_fingerprint IS NOT NULL",
+            banana,
+        )
+        return frozenset(row["listing_fingerprint"] for row in rows)
+
+    async def set_listing_fingerprints(self, settled: List[Tuple[str, str]]) -> None:
+        if not settled:
+            return
+        await self._execute(
+            """
+            UPDATE meetings m SET listing_fingerprint = v.fingerprint
+            FROM unnest($1::text[], $2::text[]) AS v(id, fingerprint)
+            WHERE m.id = v.id AND m.listing_fingerprint IS DISTINCT FROM v.fingerprint
+            """,
+            [meeting_id for meeting_id, _ in settled],
+            [fingerprint for _, fingerprint in settled],
         )
 
     async def get_meeting_by_packet_url(self, packet_url: str) -> Optional[Meeting]:

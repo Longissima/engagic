@@ -367,6 +367,8 @@ class Fetcher:
         try:
             logger.info("starting sync", city=city.banana, vendor=vendor, slug=slug)
             result.status = SyncStatus.IN_PROGRESS
+            if adapter.LISTING_FINGERPRINT_VERSION is not None:
+                adapter.known_listings = await self.db.meetings.listing_fingerprints(city.banana)
 
             try:
                 fetch_result: FetchResult = await _fetch_for_sync(adapter, city, date_range)
@@ -410,8 +412,10 @@ class Fetcher:
             matters_tracked_count = 0
             matters_duplicate_count = 0
             skipped_meetings = 0
+            unchanged_meetings = 0
             interrupted = False
             stored_meeting_ids: List[str] = []
+            settled_listings: List[Tuple[str, str]] = []
 
             logger.info("storing meetings", city=city.banana, vendor=vendor, meeting_count=len(all_meetings))
             for i, meeting_dict in enumerate(all_meetings):
@@ -422,6 +426,12 @@ class Fetcher:
                     logger.warning("processing stopped - is_running flag is false")
                     interrupted = True
                     break
+
+                if meeting_dict.get("listing_unchanged"):
+                    # Its listing is exactly what a clean sync stored: the
+                    # adapter skipped enrichment, so there is nothing to write.
+                    unchanged_meetings += 1
+                    continue
 
                 stored_meeting, storage_stats = await self.meeting_sync.sync_meeting(
                     meeting_dict,
@@ -439,16 +449,21 @@ class Fetcher:
 
                 processed_count += 1
                 stored_meeting_ids.append(stored_meeting.id)
+                if meeting_dict.get("listing_fingerprint"):
+                    settled_listings.append((stored_meeting.id, meeting_dict["listing_fingerprint"]))
                 items_stored_count += storage_stats.get('items_stored', 0)
                 matters_tracked_count += storage_stats.get('matters_tracked', 0)
                 matters_duplicate_count += storage_stats.get('matters_duplicate', 0)
+
+            await self.db.meetings.set_listing_fingerprints(settled_listings)
 
             if not interrupted:
                 # Stage 1: the original of everything these meetings name,
                 # through this adapter's rate-limited transport. A passenger:
                 # archival trouble never changes the sync's outcome.
                 try:
-                    await self.meeting_sync.archive_sources(all_meetings, city, adapter)
+                    await self.meeting_sync.archive_sources(
+                        [m for m in all_meetings if not m.get("listing_unchanged")], city, adapter)
                     # What was just archived now resolves for these meetings' items.
                     await self.db.document_blobs.refresh_meeting_documents(stored_meeting_ids)
                 except Exception as e:
@@ -478,7 +493,7 @@ class Fetcher:
             self.metrics.items_extracted.labels(city=city.banana, vendor=vendor).inc(items_stored_count)
             self.metrics.matters_tracked.labels(city=city.banana).inc(matters_tracked_count)
 
-            logger.info("sync complete", city=city.banana, vendor=vendor, meetings=processed_count, skipped_meetings=skipped_meetings, items=items_stored_count, new_matters=matters_tracked_count, duplicate_matters=matters_duplicate_count, duration_seconds=round(result.duration_seconds, 1))
+            logger.info("sync complete", city=city.banana, vendor=vendor, meetings=processed_count, skipped_meetings=skipped_meetings, unchanged_meetings=unchanged_meetings, items=items_stored_count, new_matters=matters_tracked_count, duplicate_matters=matters_duplicate_count, duration_seconds=round(result.duration_seconds, 1))
 
         except (VendorError, asyncio.TimeoutError, aiohttp.ClientError) as e:
             result.status = SyncStatus.FAILED

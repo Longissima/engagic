@@ -28,6 +28,8 @@ from vendors.adapters.parsers.router import (
     ChunkResult,
     DEFERRED,
     DOWNLOAD_FAILED,
+    ENGINE_ERROR,
+    TIMEOUT,
     ladder_for_force_method,
     summarize_runs,
 )
@@ -37,6 +39,10 @@ from vendors.session_manager_async import AsyncSessionManager
 from exceptions import VendorBotWallError, VendorHTTPError
 
 logger = get_logger(__name__).bind(component="vendor")
+
+# Chunk outcomes that say nothing about the document: the next sync may do
+# better, so a meeting that hit one is never fingerprinted as settled.
+TRANSIENT_CHUNK_FAILURES = frozenset({DOWNLOAD_FAILED, TIMEOUT, ENGINE_ERROR})
 
 
 def _get_pdf_link_display_text(page, link_rect) -> str:
@@ -105,6 +111,17 @@ class AsyncBaseAdapter:
 
     ORIGINALS_ARCHIVE_SUPPORTED = False
 
+    # Listing fingerprints. A sync re-reads every meeting in its window, and
+    # most are byte-for-byte what we already stored; the expensive part is the
+    # per-meeting enrichment (HTML agenda, packet download, chunker) behind
+    # each listing row. An adapter that opts in fingerprints what its listing
+    # shows for a meeting (posted stamp, document links, title) and skips the
+    # enrichment when that exact fingerprint is already stored; the fetcher
+    # then skips the store as well. The version is part of every fingerprint:
+    # bump it when the enrichment changes (a parser fix, a new item source) so
+    # every stored meeting is enriched again on its next sync. None opts out.
+    LISTING_FINGERPRINT_VERSION: Optional[str] = None
+
     def __init__(
         self,
         city_slug: str,
@@ -124,6 +141,10 @@ class AsyncBaseAdapter:
         self.metrics = cast(MetricsCollector, metrics or NullMetrics())
         self._originals_only = False
         self._archive_discovery_errors = []
+        # Fingerprints of meetings stored by a clean sync; the fetcher fills it.
+        self.known_listings: frozenset = frozenset()
+        # vendor_ids whose enrichment failed transiently this fetch.
+        self._enrichment_gaps: set = set()
         self._document_acquirer = DocumentSourceAcquirer(
             self._load_document_response,
             stream_loader=self._get_archive_document,
@@ -661,6 +682,25 @@ class AsyncBaseAdapter:
     # Concurrency helper
     # ------------------------------------------------------------------
 
+    def listing_fingerprint(self, *parts: Any) -> Optional[str]:
+        if self.LISTING_FINGERPRINT_VERSION is None:
+            return None
+        material = "\x1f".join([self.vendor, self.LISTING_FINGERPRINT_VERSION, *(str(p) for p in parts)])
+        return hashlib.sha256(material.encode()).hexdigest()
+
+    def settle_listing_fingerprints(self, meetings: List[Dict[str, Any]], outcomes: List[Any]) -> None:
+        """Keep a fingerprint only on a meeting whose enrichment ran clean:
+        one that raised or hit a transient failure is enriched again next sync."""
+        for meeting, outcome in zip(meetings, outcomes):
+            if isinstance(outcome, BaseException) or str(meeting.get("vendor_id")) in self._enrichment_gaps:
+                meeting.pop("listing_fingerprint", None)
+
+    def listing_unchanged(self, meeting: Dict[str, Any]) -> bool:
+        """True when this meeting's listing is exactly what a clean sync stored.
+        Never in originals mode: the archive needs every document every time."""
+        fingerprint = meeting.get("listing_fingerprint")
+        return bool(fingerprint) and not self._originals_only and fingerprint in self.known_listings
+
     async def _bounded_gather(
         self,
         coros,
@@ -822,6 +862,8 @@ class AsyncBaseAdapter:
     ) -> None:
         """Accumulate cascade audits per meeting; fetch_meetings() stamps them
         onto outgoing meeting dicts so they reach queue.processing_metadata."""
+        if vendor_id and result.failure_reason in TRANSIENT_CHUNK_FAILURES:
+            self._enrichment_gaps.add(str(vendor_id))
         if vendor_id:
             self._chunk_audits.setdefault(str(vendor_id), []).append({
                 **result.audit(),
@@ -1162,6 +1204,7 @@ class AsyncBaseAdapter:
                 raise ValueError("Use increasing, timezone-free midnight date boundaries")
         self._originals_only = originals_only
         self._archive_discovery_errors = []
+        self._enrichment_gaps = set()
         self._explicit_range = (start, end) if start is not None else None
         try:
             result = await self._fetch_validated_meetings(days_back, days_forward)
