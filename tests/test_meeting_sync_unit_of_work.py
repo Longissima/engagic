@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 from asyncpg import Connection
 
+from config import config
 from database.id_generation import generate_matter_id, generate_meeting_id
 from database.models import AttachmentInfo, MatterMetadata
 from database.repositories_async.items import ItemRepository
@@ -602,7 +603,8 @@ class _CaptureOutbox(PipelineLifecycleRepository):
 
 
 @pytest.mark.asyncio
-async def test_queue_publication_intent_is_version_keyed_and_consumer_ready():
+async def test_queue_publication_intent_is_version_keyed_and_consumer_ready(monkeypatch):
+    monkeypatch.setattr(config, "SUMMARIES", True)
     repository = _CaptureOutbox()
     connection = cast(Connection, object())
 
@@ -624,6 +626,28 @@ async def test_queue_publication_intent_is_version_keyed_and_consumer_ready():
     assert event["aggregate_type"] == "matter"
     assert event["payload"]["work_version"] == "sv1:abc"
     assert event["conn"] is connection
+
+
+@pytest.mark.asyncio
+async def test_no_queue_job_is_written_while_summaries_are_off(monkeypatch):
+    # Every queue job is summary work; with the processor off they only pile up.
+    monkeypatch.setattr(config, "SUMMARIES", False)
+    repository = _CaptureOutbox()
+
+    for job_type in ("meeting", "matter"):
+        await repository.enqueue_queue_job(
+            source_url=f"{job_type}://alphaCA_x",
+            job_type=job_type,
+            payload={},
+            aggregate_id="alphaCA_x",
+            meeting_id=None,
+            banana="alphaCA",
+            priority=100,
+            work_version="v1",
+            conn=cast(Connection, object()),
+        )
+
+    assert repository.calls == []
 
 
 @pytest.mark.asyncio

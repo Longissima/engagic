@@ -268,6 +268,13 @@ class Config:
         # receives perfect shape" contract, which the corpus dissolved.
         self.SYNC_CHUNKING = os.getenv("ENGAGIC_SYNC_CHUNKING", "true").lower() == "true"
 
+        # Whether engagic writes LLM summaries. Off (default) since 2026-12-02:
+        # motioncount reads the originals and writes its own, so sync no longer
+        # queues meeting or matter jobs; sync, matter tracking, archival and the
+        # corpus window run as before. True restores the queue for the
+        # processor (engagic-processor, disabled while this is off).
+        self.SUMMARIES = os.getenv("ENGAGIC_SUMMARIES", "false").lower() == "true"
+
         # Stage 1 at sync (MeetingSyncOrchestrator.archive_sources): new
         # original downloads per city per sync. Already-archived sources cost
         # no request, so steady state is the handful a sync newly discovers;

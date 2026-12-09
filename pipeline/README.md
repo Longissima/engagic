@@ -44,6 +44,8 @@ Item metadata from the chunker is never persisted, so anything the funnel does n
 
 ## Processing
 
+Summaries are off by default since 2026-12-02 (`ENGAGIC_SUMMARIES`): every queue job is summary work, so sync writes none and `process` finds nothing new. Sync, matter tracking, archival and the corpus window are unaffected; motioncount reads the originals and writes its own.
+
 `Processor.run_pipeline_runtime` claims typed jobs (`models.py`: `MeetingJob`, `MatterJob`) with `FOR UPDATE SKIP LOCKED`. `job_runner.py` owns the execution policy and `outcomes.py` the typed results. Each claim carries a work version and a token; every write checks both, so a re-sync that changes the meeting mid-claim supersedes the stale job instead of overwriting newer data.
 
 `process_meeting` chooses a path in this order:

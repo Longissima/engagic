@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from asyncpg import Connection
 
+from config import config
 from database.repositories_async.base import BaseRepository
 
 
@@ -538,7 +539,14 @@ class PipelineLifecycleRepository(BaseRepository):
         processing_metadata: Optional[Dict[str, Any]] = None,
         conn: Optional[Connection] = None,
     ) -> None:
-        """Write a version-keyed queue publication intent in the caller's UoW."""
+        """Write a version-keyed queue publication intent in the caller's UoW.
+
+        Every queue job is summary work, so with summaries off nothing is
+        written: a job nothing drains only grows the queue (178k pending rows
+        by 2026-12-02, with the processor disabled).
+        """
+        if not config.SUMMARIES:
+            return
         await self.enqueue_outbox(
             event_key=f"queue.enqueue:{source_url}:{work_version or 'legacy'}",
             event_type="queue.enqueue",
@@ -910,13 +918,28 @@ class PipelineLifecycleRepository(BaseRepository):
         audit: Dict[str, Any],
         conn: Optional[Connection] = None,
     ) -> None:
+        """Append how this sync read the meeting, unless it read it exactly as
+        the last sync did. Every resync used to append an identical row: 2.0M
+        rows for 1.0M meetings, 1.0M of them repeats (pruned 2026-12-02). A
+        change of path or counts still appends, so the journal keeps every
+        transition, and retired-item archives are written elsewhere."""
         async with self._ensure_conn(conn) as connection:
             await connection.execute(
                 """
                 INSERT INTO meeting_ingest_audits (
                     meeting_id, banana, vendor, slug, source_path,
                     item_count, attachment_count, audit
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+                )
+                SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM (
+                        SELECT audit FROM meeting_ingest_audits
+                        WHERE meeting_id = $1 AND source_path <> 'superseded_items'
+                        ORDER BY observed_at DESC, id DESC
+                        LIMIT 1
+                    ) latest
+                    WHERE latest.audit = $8::jsonb
+                )
                 """,
                 meeting_id,
                 banana,

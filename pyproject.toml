@@ -41,7 +41,7 @@ dependencies = [
     "python-dateutil>=2.8.2",
     "qrcode>=8.0",
     "requests",
-    "stripe>=11.3.0",
+    "stripe>=17.1.0",
     "structlog>=24.1.0",
     "uszipcode>=1.0.1",
     "sqlalchemy-mate<2",

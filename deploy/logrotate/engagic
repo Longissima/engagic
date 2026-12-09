@@ -1,0 +1,20 @@
+# Engagic job logs (sweeps, minutes ingest, security). Install:
+#   sudo cp deploy/logrotate/engagic /etc/logrotate.d/engagic
+#
+# Without this the sweep logs only grew: sweep-unpulsed.log reached 305M and
+# the directory 557M by 2026-12-02, the day the disk filled. copytruncate,
+# because the jobs append through long-lived handles and shell redirects that
+# never reopen on rotation.
+
+/var/log/engagic/*.log
+{
+    daily
+    rotate 7
+    maxsize 100M
+    copytruncate
+    compress
+    delaycompress
+    missingok
+    notifempty
+    su root root
+}

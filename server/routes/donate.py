@@ -39,8 +39,9 @@ async def create_checkout_session(donate_request: DonateRequest):
         amount = donate_request.amount
         logger.info("creating checkout session", amount_cents=amount, amount_dollars=amount/100)
 
+        # No payment_method_types: the endive API removed it. The methods turned on in the
+        # dashboard (cards, Link, wallets) are offered automatically.
         session = stripe.checkout.Session.create(
-            payment_method_types=["card"],
             line_items=[{
                 "price_data": {
                     "currency": "usd",
