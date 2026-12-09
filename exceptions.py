@@ -174,6 +174,16 @@ class VendorError(EngagicError):
         super().__init__(message, context)
 
 
+class TunnelDownError(VendorError):
+    """The residential tunnel is not accepting connections.
+
+    A transport outage, not a fact about the jurisdiction: the tunnel is a reverse
+    SSH forward from a laptop, and it drops whenever the laptop sleeps. Syncs that
+    needed it are deferred and retried once it is back, never counted as failures
+    (pipeline/fetcher.py SyncStatus.DEFERRED).
+    """
+
+
 class VendorHTTPError(VendorError):
     """HTTP request to vendor failed
 
@@ -218,6 +228,15 @@ class VendorHTTPError(VendorError):
             return True
         return self.status_code >= 500
 
+
+
+class VendorBotWallError(VendorHTTPError):
+    """A WAF answered with a challenge page (Cloudflare, Imperva) instead of content.
+
+    An account-class failure, never retried: once a WAF challenges, every
+    further request deepens the block. The city fails and the sweep's backoff
+    spaces out the next attempt.
+    """
 
 class VendorParsingError(VendorError):
     """Failed to parse vendor HTML/JSON

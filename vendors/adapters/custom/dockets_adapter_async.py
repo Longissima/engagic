@@ -39,7 +39,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from bs4 import BeautifulSoup, Tag
 
 from config import config
-from exceptions import VendorHTTPError
+from exceptions import VendorBotWallError
 from vendors.adapters.base_adapter_async import AsyncBaseAdapter
 
 SYSTEMS_FILE = Path(config.DB_DIR) / "docket_systems.json"
@@ -48,7 +48,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
 
 
-class BotWallError(VendorHTTPError):
+class BotWallError(VendorBotWallError):
     """A challenge page where a listing was expected: stop the system, record nothing."""
 
 

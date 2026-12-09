@@ -121,19 +121,21 @@ psql -U engagic -h localhost engagic
 
 ## Systemd Services
 
-Seven units, all enabled on boot:
+Units tracked in `deploy/systemd/` are the source of truth; install with `cp` + `systemctl daemon-reload`.
 
 | Unit | Type | Description |
 |---|---|---|
 | engagic-api.service | simple | Uvicorn API on :8000 |
-| engagic-fetcher.service | simple | Auto city sync (pipeline.conductor fetcher) |
-| engagic-processor.service | simple | Queue worker (pipeline.conductor processor), 3GB memory limit |
+| engagic-pulse.service | simple | Change-signal watcher; syncs jurisdictions whose signal moved (pipeline.conductor pulse) |
+| engagic-sweep.service | simple | Continuous full sync of everything else, hourly floor (pipeline.conductor sweep) |
+| engagic-corpus-window.timer | timer | Back-to-back attachment extraction into the R2 corpus, no LLM |
+| engagic-processor.service | simple | Summaries queue worker (pipeline.conductor processor); disabled, processing is run deliberately |
 | engagic-mcp.service | simple | MCP server on :8003 |
 | engagic-digest.timer | timer | Weekly digest (Sundays 14:00 UTC) |
 | engagic-digest.service | oneshot | Runs weekly_digest (triggered by timer) |
 | motioncount-api.service | simple | Motioncount API on :8001 |
 
-All engagic services run as `engagic:engagic` user. motioncount-api currently runs as root.
+Pulse, sweep and corpus-window run as root (adapters rewrite root-only vendor config under data/); the API and MCP run as `engagic`.
 
 ### Common Commands
 
@@ -142,7 +144,7 @@ All engagic services run as `engagic:engagic` user. motioncount-api currently ru
 systemctl list-units 'engagic-*' 'motioncount-*' --all
 
 # Start/stop/restart
-systemctl start engagic-fetcher
+systemctl restart engagic-pulse engagic-sweep
 systemctl restart engagic-api
 systemctl stop engagic-processor
 
@@ -206,12 +208,11 @@ Root crontab (`sudo crontab -l`) has 14 active jobs:
 | Daily 9 AM UTC | Motioncount daily alerts |
 | Daily 1 PM UTC | Happening Today analysis (8am EST) |
 | Daily 2 PM UTC | Happening Today email (9am EST) |
-| Sundays 2 AM UTC | Watchlist sync |
 | Sundays 5 AM UTC | Minutes URL sweep (`scripts/sweep_minutes.py --days-back 120`) |
 | Daily 6 AM UTC | Minutes ingest into R2 corpus (`scripts/ingest_minutes.py --days-back 180 --limit 2000`) |
-| Daily 7 AM UTC | Minutes to votes (`scripts/parse_minutes_votes.py --apply --days-back 200`) |
+| Daily 7 AM UTC | Minutes to votes (`scripts/parse_minutes_votes.py --apply --days-back 200`); paused since 2026-10-09 |
 
-**Minutes supply** (scheduled 2026-09-11; built 2026-08-04): the daemon's resync
+**Minutes supply** (scheduled 2026-09-11; built 2026-08-04): sync's
 window is 28 days back and 28 days forward. Minutes can arrive later, so
 `scripts/sweep_minutes.py` re-fetches listings with a 120-day back-window and
 fills only `meetings.minutes_url` (listing or API metadata; ProudCity and
@@ -251,7 +252,7 @@ curl http://localhost:8000/api/queue-stats
 
 ```bash
 journalctl -u engagic-api -f
-journalctl -u engagic-fetcher -f
+journalctl -u engagic-pulse -u engagic-sweep -f
 journalctl -u engagic-processor -f
 journalctl -u engagic-mcp -f
 
@@ -271,7 +272,8 @@ ps aux --sort=-%mem | head -10
 - Base system: ~200 MB
 - engagic-api: ~200 MB
 - engagic-processor: up to 3 GB (hard-limited via MemoryMax)
-- engagic-fetcher: ~200 MB
+- engagic-pulse: ~0.5-2 GB (MemoryMax 3 GB)
+- engagic-sweep: ~0.5 GB (MemoryMax 1.6 GB)
 - engagic-mcp: ~100 MB
 - Total stable: ~1.5-2 GB
 
@@ -286,9 +288,8 @@ cd /opt/engagic
 git pull
 uv sync
 
-# Restart affected services
-systemctl restart engagic-api
-systemctl restart engagic-fetcher engagic-processor
+# Restart affected services (API + both sync daemons, migrations first)
+./run.sh restart
 
 # Verify
 systemctl status engagic-api
@@ -314,9 +315,9 @@ PGPASSWORD=... pg_dump -U engagic -h localhost engagic | gzip > /tmp/engagic_man
 ### Restore
 
 ```bash
-systemctl stop engagic-api engagic-fetcher engagic-processor
+systemctl stop engagic-api engagic-pulse engagic-sweep
 gunzip -c /opt/engagic/data/backups/engagic_YYYYMMDD.sql.gz | psql -U engagic -h localhost engagic
-systemctl start engagic-api engagic-fetcher engagic-processor
+systemctl start engagic-api engagic-pulse engagic-sweep
 ```
 
 ---

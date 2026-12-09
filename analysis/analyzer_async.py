@@ -52,6 +52,8 @@ from pipeline.document_artifacts import (
 )
 from pipeline.utils import attachment_identity
 from vendors.rate_limiter_async import get_rate_limiter, vendor_for_url
+from vendors.network_routes import routes_via_tunnel
+from vendors.session_manager_async import AsyncSessionManager
 
 from config import config, get_logger
 
@@ -339,7 +341,14 @@ class AsyncAnalyzer:
     ) -> DocumentResponse:
         """Fetch or conditionally validate one URL with bounded retries."""
         safe_url = attachment_identity(url)
-        session = await self._session_for_download()
+        # A host on a network that blocks the VPS downloads through the
+        # residential tunnel's shared session, not this rotating direct one.
+        tunneled = await routes_via_tunnel(url)
+        session = (
+            await AsyncSessionManager.get_session("documents", timeout_total=300, url=url)
+            if tunneled
+            else await self._session_for_download()
+        )
         vendor = vendor_for_url(url)
         attempts = 3
         conditional_headers = {
@@ -451,7 +460,8 @@ class AsyncAnalyzer:
                         original_error=e,
                     ) from e
         finally:
-            await self._release_download_session(session)
+            if not tunneled:
+                await self._release_download_session(session)
         raise DocumentDownloadError(
             f"Failed to download document from {safe_url}",
             document_url=safe_url,

@@ -124,13 +124,60 @@ class PulseRepository(BaseRepository):
     async def list_dirty(self) -> List[Dict[str, Any]]:
         rows = await self._fetch(
             """
-            SELECT banana, dirty_full, dirty_dates
-            FROM jurisdiction_pulse
-            WHERE dirty_since IS NOT NULL
-            ORDER BY dirty_since
+            SELECT p.banana, j.vendor, p.dirty_full, p.dirty_dates
+            FROM jurisdiction_pulse p
+            JOIN jurisdictions j USING (banana)
+            WHERE p.dirty_since IS NOT NULL
+            ORDER BY p.dirty_since
             """
         )
         return [dict(row) for row in rows]
+
+    async def list_sweep_vendors(self) -> List[str]:
+        rows = await self._fetch(
+            "SELECT DISTINCT vendor FROM jurisdictions WHERE status = 'active' AND vendor IS NOT NULL"
+        )
+        return [row["vendor"] for row in rows]
+
+    async def list_sweep_due(
+        self,
+        vendor: str,
+        *,
+        floor_seconds: int,
+        watched_seconds: int,
+        exclude: Sequence[str],
+        limit: int,
+    ) -> List[str]:
+        """Active jurisdictions of one vendor owed a full sync, stalest first.
+
+        A jurisdiction pulse watches cleanly only owes the slow safety-net
+        sync; everything else (no signal, dead signal, BoardBook) is due on
+        the floor. "Watched cleanly" means usable, probed within a day, and the
+        last probe succeeded: a transient failure keeps usable set, and 409
+        CivicPlus jurisdictions sat on the weekly net for weeks while every
+        probe timed out.
+        """
+        rows = await self._fetch(
+            """
+            SELECT j.banana
+            FROM jurisdictions j
+            LEFT JOIN jurisdiction_pulse p ON p.banana = j.banana
+            WHERE j.status = 'active' AND j.vendor = $1
+              AND NOT (j.banana = ANY($4::text[]))
+              AND (j.last_synced_at IS NULL OR j.last_synced_at < NOW() - make_interval(secs =>
+                    CASE WHEN p.usable AND p.consecutive_failures = 0
+                              AND p.checked_at > NOW() - INTERVAL '1 day' AND j.vendor <> 'boardbook'
+                         THEN $3::int ELSE $2::int END))
+            ORDER BY j.last_synced_at NULLS FIRST, j.banana
+            LIMIT $5
+            """,
+            vendor,
+            floor_seconds,
+            watched_seconds,
+            list(exclude),
+            limit,
+        )
+        return [row["banana"] for row in rows]
 
     async def clear_dirty(self, bananas: Sequence[str], observed_before: datetime) -> int:
         """Clear only rows with no change observed after the sync started; a

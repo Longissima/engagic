@@ -27,16 +27,18 @@ import re
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, cast
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
 
-from config import config, get_logger
+from config import get_logger
 from vendors.adapters.html_attrs import string_list_attr
-from exceptions import VendorHTTPError
+from exceptions import TunnelDownError, VendorBotWallError, VendorHTTPError
 from pipeline.protocols import MetricsCollector
-from vendors.adapters.base_adapter_async import AsyncBaseAdapter
+from vendors.adapters.base_adapter_async import BOT_CHALLENGE_RE, AsyncBaseAdapter
+from vendors.network_routes import IMPERSONATED_TUNNEL_HOSTS, tunnel_listening, tunnel_proxy_url
+from vendors.rate_limiter_async import get_rate_limiter
 from vendors.adapters.parsers.municode_parser import parse_html_agenda
 
 logger = get_logger(__name__).bind(component="vendor")
@@ -54,12 +56,29 @@ _BLOB_GUID_RE = re.compile(r'MEET-(?:Agenda|Packet|Minutes)-([a-f0-9-]{32,36})\.
 _ADA_ME_RE = re.compile(r'[?&]me=([a-f0-9-]{32,36})', re.IGNORECASE)
 
 
+def _direct_blob_url(url: str) -> Optional[str]:
+    """The Azure blob behind a document link, or None. PublishPage wraps blobs
+    in meetings.municode.com/d/f?u=<blob>; the HEAD must go to Azure itself,
+    not through that tunneled, Cloudflare-fronted redirect."""
+    parsed = urlparse(url)
+    if (parsed.hostname or "").startswith("mccmeetings.blob.core."):
+        return url
+    inner = parse_qs(parsed.query).get("u", [None])[0]
+    if inner and (urlparse(inner).hostname or "").startswith("mccmeetings.blob.core."):
+        return inner.replace(" ", "%20")
+    return None
+
+
 class _CurlCffiResponse:
     """Wraps curl_cffi response to match aiohttp.ClientResponse interface."""
 
     def __init__(self, resp):
         self._resp = resp
         self.status = resp.status_code
+        self.headers = resp.headers
+
+    def release(self) -> None:
+        pass
 
     async def text(self):
         return self._resp.text
@@ -107,6 +126,13 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
     """Async adapter for cities using Municode platform."""
 
     MINUTES_DISCOVERY_SUPPORTED = True
+    # API mode fingerprints list.json's RevisionID/Changed. Drupal and
+    # PublishPage rows link blobs named by meeting GUID, which a republish
+    # overwrites in place, so the row alone cannot see a revision: their
+    # fingerprint adds each linked blob's ETag from a HEAD to Azure (direct,
+    # unpaced) instead of the tunneled, Cloudflare-fronted adaHtmlDocument
+    # fetch it saves. Verified 2026-12-09: blob HEAD answers ETag + Content-MD5.
+    LISTING_FINGERPRINT_VERSION = "1"
 
     def __init__(self, city_slug: str, city_code: Optional[str] = None, metrics: Optional[MetricsCollector] = None):
         super().__init__(city_slug, vendor="municode", metrics=metrics)
@@ -115,7 +141,8 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         self._discovered_city_code: Optional[str] = None
         self._is_drupal = False
         self._drupal_url: Optional[str] = None
-        self._proxy: Optional[str] = None
+        # Every mode fetches meetings.municode.com agendas, which need the tunnel.
+        self._proxy: Optional[str] = tunnel_proxy_url() or None
         self._curl_session = None
         self._tunnel_down = False
         self._drupal_minutes_cache: Optional[Dict[str, str]] = None
@@ -137,7 +164,6 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             self._drupal_url = slug_config["drupal_url"].rstrip("/")
             self.base_url = "https://meetings.municode.com"
             self._city_code_override = city_code or slug_config.get("city_code") or self.slug.upper()
-            self._proxy = config.RESIDENTIAL_PROXY
         elif slug_config.get("base_url"):
             # Self-hosted API mode: same REST API as subdomain, different domain
             self._is_publish_page = False
@@ -276,10 +302,11 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                 if isinstance(item, dict):
                     self._try_discover_city_code(item)
 
-    # -- Drupal mode: curl_cffi + residential proxy for Cloudflare bypass --
-    # Routes ALL requests to the Drupal domain through the proxy (listing pages,
-    # /media/ PDFs, etc.). Requests to other domains (meetings.municode.com,
-    # mccmeetings.blob) go through normal aiohttp.
+    # -- curl_cffi + residential proxy for Cloudflare-challenged hosts --
+    # Routes requests to the Drupal domain (listing pages, /media/ PDFs) and to
+    # the challenged hosts in network_routes.IMPERSONATED_TUNNEL_HOSTS
+    # (meetings.municode.com's adaHtmlDocument agendas, since 2026-12-08)
+    # through the proxy. Blob storage and everything else stay on aiohttp.
 
     async def _get_curl_session(self):
         """Lazy-init a reusable curl_cffi async session.
@@ -304,6 +331,11 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         """Check if URL is on the Drupal site (needs proxy)."""
         return bool(self._drupal_url and self._drupal_url in url)
 
+    def _needs_impersonation(self, url: str) -> bool:
+        if (urlparse(url).hostname or "").lower() in IMPERSONATED_TUNNEL_HOSTS:
+            return True
+        return self._is_drupal and self._is_drupal_domain(url)
+
     async def _request(self, method: str, url: str, **kwargs):
         """Route Drupal domain requests through residential proxy.
 
@@ -311,16 +343,15 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         curl_cffi with Chrome TLS fingerprint to bypass Cloudflare.
         Everything else (meetings.municode.com, blob storage) uses normal aiohttp.
         """
-        if not self._is_drupal or not self._is_drupal_domain(url) or not self._proxy:
+        if not self._proxy or not self._needs_impersonation(url):
             return await super()._request(method, url, **kwargs)
 
-        if self._tunnel_down:
-            raise VendorHTTPError(
-                "Residential proxy tunnel is down, skipping",
-                vendor=self.vendor, url=url, city_slug=self.slug,
-            )
+        self.used_tunnel = True
+        if self._tunnel_down or not await tunnel_listening():
+            raise TunnelDownError("Residential tunnel is down", vendor=self.vendor, city_slug=self.slug)
 
         session = await self._get_curl_session()
+        await get_rate_limiter().wait_tunnel(self.vendor, url)
         start_time = time.time()
 
         try:
@@ -339,7 +370,12 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             )
 
             if resp.status_code >= 400:
-                raise VendorHTTPError(
+                error_cls = (
+                    VendorBotWallError
+                    if BOT_CHALLENGE_RE.search(resp.text[:4000])
+                    else VendorHTTPError
+                )
+                raise error_cls(
                     f"HTTP {resp.status_code}",
                     vendor=self.vendor, status_code=resp.status_code,
                     url=url, city_slug=self.slug,
@@ -435,12 +471,15 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             for meeting in filtered:
                 meeting.pop("_parsed_date", None)
                 meeting.pop("_meeting_guid", None)
+                meeting.pop("_blob_urls", None)
             return filtered
 
         # Enrich meetings with HTML agenda items (same path as PublishPage)
         semaphore = asyncio.Semaphore(5)
 
         async def enrich_meeting(meeting: Dict[str, Any]) -> None:
+            if await self._listing_settled(meeting):
+                return
             if meeting.get("meeting_status") in ("cancelled", "postponed", "deferred"):
                 return
             guid = meeting.get("_meeting_guid")
@@ -451,7 +490,12 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     items_data = None
                     try:
                         items_data = await self._fetch_html_agenda_items(html_url)
+                    except VendorBotWallError:
+                        # A challenged host challenges every item: stop the city
+                        # rather than walk the rest of its meetings into the wall.
+                        raise
                     except Exception as e:
+                        self._enrichment_gaps.add(str(meeting["vendor_id"]))
                         logger.debug("HTML agenda fetch failed, trying PDF",
                                      vendor="municode", slug=self.slug, error=str(e))
 
@@ -478,11 +522,13 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                         meeting["items"] = chunked
 
         await self._bounded_gather([enrich_meeting(m) for m in filtered], max_concurrent=4, return_exceptions=False)
+        self._settle_municode_fingerprints(filtered)
 
         # Clean up internal fields
         for meeting in filtered:
             meeting.pop("_parsed_date", None)
             meeting.pop("_meeting_guid", None)
+            meeting.pop("_blob_urls", None)
 
         return filtered
 
@@ -562,6 +608,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             agenda_url = None
             packet_url = None
             minutes_url = None
+            blob_urls: List[str] = []
 
             if minutes_cell:
                 minutes_link = minutes_cell.find("a", href=True)
@@ -585,6 +632,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
 
                     # PDF on Municode blob storage
                     elif "mccmeetings.blob" in href:
+                        blob_urls.append(href)
                         guid = self._extract_guid_from_blob_url(href)
                         if guid:
                             meeting_guid = meeting_guid or guid
@@ -607,6 +655,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                 "start": parsed_date.isoformat() if parsed_date else None,
                 "_parsed_date": parsed_date,
                 "_meeting_guid": meeting_guid,
+                "_blob_urls": blob_urls,
             }
 
             if agenda_url:
@@ -666,6 +715,51 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
 
         return parsed
 
+    async def _listing_settled(self, meeting: Dict[str, Any]) -> bool:
+        """Fingerprint a Drupal/PublishPage row by its fields plus the ETag of
+        every blob it links; True when that is what a clean sync stored. A row
+        with no blob, or a HEAD that fails, gets no fingerprint and is
+        enriched as before."""
+        blob_urls = sorted({
+            blob for url in [*(meeting.get("_blob_urls") or []), meeting.get("agenda_url"),
+                             meeting.get("packet_url"), meeting.get("minutes_url")]
+            if url and (blob := _direct_blob_url(url))
+        })
+        if not blob_urls or self.LISTING_FINGERPRINT_VERSION is None:
+            return False
+        versions = []
+        for url in blob_urls:
+            try:
+                response = await self._request("HEAD", url)
+            except Exception:  # Intentionally broad: any doubt means enrich
+                return False
+            version = response.headers.get("ETag") or response.headers.get("Content-MD5")
+            response.release()
+            if not version:
+                return False
+            versions.append(f"{url}={version}")
+        meeting["listing_fingerprint"] = self.listing_fingerprint(
+            meeting.get("vendor_id"), meeting.get("title"), meeting.get("start"),
+            meeting.get("agenda_url"), meeting.get("packet_url"), meeting.get("minutes_url"),
+            meeting.get("location"), meeting.get("meeting_status"), *versions,
+        )
+        if self.listing_unchanged(meeting):
+            meeting["listing_unchanged"] = True
+            return True
+        return False
+
+    def _settle_municode_fingerprints(self, meetings: List[Dict[str, Any]]) -> None:
+        """Drop the fingerprint of any meeting whose enrichment failed
+        transiently. Gaps are keyed by vendor_id, by GUID (chunk audits) or
+        by the adaHtmlDocument URL (_fetch_html_agenda_items)."""
+        for meeting in meetings:
+            guid = meeting.get("_meeting_guid")
+            keys = {str(meeting.get("vendor_id")), meeting.get("agenda_url")}
+            if guid:
+                keys |= {str(guid), self._build_html_packet_url(guid)}
+            if keys & self._enrichment_gaps:
+                meeting.pop("listing_fingerprint", None)
+
     def _build_html_packet_url(self, meeting_guid: str) -> str:
         """Build HTML agenda packet URL with full attachments (ip=True)."""
         return f"https://meetings.municode.com/adaHtmlDocument/index?cc={self.city_code}&me={meeting_guid}&ip=True"
@@ -715,7 +809,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             logger.warning("failed to parse CalendarDate", vendor="municode", slug=self.slug, calendar_date=calendar_date, error=str(e))
             return None
 
-    async def _fetch_meetings_impl(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_impl(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Fetch meetings from Municode API, PublishPage HTML, or Drupal listing."""
         if self._is_drupal:
             return await self._fetch_drupal_meetings(days_back, days_forward)
@@ -738,6 +832,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         )
 
         processed = [r for r in results if r is not None]
+        self._settle_municode_fingerprints(processed)
         logger.info("municode meetings processed", vendor="municode", slug=self.slug, processed=len(processed), total=len(meetings))
 
         return processed
@@ -857,6 +952,8 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             semaphore = asyncio.Semaphore(5)
 
             async def enrich_meeting(meeting: Dict[str, Any]) -> None:
+                if await self._listing_settled(meeting):
+                    return
                 guid = meeting.get("_meeting_guid")
                 if not guid:
                     return
@@ -867,7 +964,12 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     items_data = None
                     try:
                         items_data = await self._fetch_html_agenda_items(html_url)
+                    except VendorBotWallError:
+                        # A challenged host challenges every item: stop the city
+                        # rather than walk the rest of its meetings into the wall.
+                        raise
                     except Exception as e:
+                        self._enrichment_gaps.add(str(meeting["vendor_id"]))
                         logger.debug("HTML agenda fetch failed, trying PDF",
                                      vendor="municode", slug=self.slug, error=str(e))
 
@@ -892,6 +994,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                             meeting["items"] = chunked
 
             await self._bounded_gather([enrich_meeting(m) for m in filtered], max_concurrent=4, return_exceptions=False)
+            self._settle_municode_fingerprints(filtered)
 
             # Clean up internal fields
             for meeting in filtered:
@@ -1141,6 +1244,13 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
         if self._minutes_discovery_only:
             return result
 
+        result["listing_fingerprint"] = self.listing_fingerprint(
+            meeting_id, meeting.get("RevisionID"), meeting.get("Changed"), meeting.get("Visibility"),
+            full_title, result["start"], packet_url, agenda_api_url, minutes_url,
+        )
+        if self.listing_unchanged(result):
+            result["listing_unchanged"] = True
+
         # Get meeting GUID for HTML agenda construction
         meeting_guid = self._extract_meeting_guid(meeting)
 
@@ -1148,8 +1258,8 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             html_url = agenda_api_url or self._build_html_packet_url(meeting_guid)
             result["agenda_url"] = html_url
 
-            # Skip enrichment for cancelled meetings
-            if meeting_status not in ("cancelled", "postponed", "deferred"):
+            # Skip enrichment for cancelled meetings and unchanged listings
+            if meeting_status not in ("cancelled", "postponed", "deferred") and not result.get("listing_unchanged"):
                 items_data = await self._fetch_html_agenda_items(html_url)
                 if items_data and items_data.get("items"):
                     result["items"] = items_data["items"]
@@ -1202,6 +1312,7 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             return parsed
 
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            self._enrichment_gaps.add(html_url)
             logger.warning("failed to fetch/parse HTML agenda", vendor="municode", slug=self.slug, url=html_url[:80], error=str(e))
             return None
 

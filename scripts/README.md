@@ -6,7 +6,7 @@ Rules for new scripts are in the cookbook skill: stream and resume, bounded fan-
 
 ## Entry point
 
-`deploy.sh` is `run.sh` at the repo root (a symlink; never `sed -i` it). It wraps sync, process, deploy, logs, services, moderation and map commands, and resolves the target names `knowns`, `all`, `unpulsed` and `schools` by regenerating lists in `munis/` from the database.
+`deploy.sh` is `run.sh` at the repo root (a symlink; never `sed -i` it). It wraps sync, process, deploy, logs, services, moderation and map commands, and resolves the target names `knowns`, `all` and `schools` by regenerating lists in `munis/` from the database.
 
 ## Index
 

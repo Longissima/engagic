@@ -37,7 +37,7 @@ from config import config, get_logger
 from database.db_postgres import Database
 from database.models import Jurisdiction
 from exceptions import VendorError
-from pipeline.fetcher import SyncStatus
+from pipeline.fetcher import DEFERRED_RETRY_SECONDS, SyncStatus
 from vendors.factory import get_async_adapter
 from vendors.rate_limiter_async import SLOTS, get_rate_limiter
 from vendors.session_manager_async import AsyncSessionManager
@@ -266,7 +266,7 @@ async def _get(
 ) -> Tuple[int, Dict[str, str], str]:
     """GET, or POST when json_body is given (eScribe's calendar is a POST).
     params may be a list of pairs for repeated keys."""
-    session = await AsyncSessionManager.get_session(vendor)
+    session = await AsyncSessionManager.get_session(vendor, url=url)
     await get_rate_limiter().wait_if_needed(vendor, url)
     method = "POST" if json_body is not None else "GET"
     try:
@@ -872,6 +872,7 @@ class PulseWatcher:
         # city-hosted vendor (CivicPlus) never starves the SaaS APIs.
         self.lanes = {vendor: asyncio.Semaphore(SLOTS.get(vendor, 1)) for vendor in self.vendors}
         self.in_flight: Dict[str, asyncio.Task] = {}
+        self.sync_lanes: Dict[str, asyncio.Task] = {}
         self.counts: Dict[str, int] = {}
         self.sync_failures: Dict[str, Tuple[int, float]] = {}  # banana -> (failures, retry at, monotonic)
         self._roster: List[Probe] = []
@@ -964,12 +965,15 @@ class PulseWatcher:
                     duration_seconds=round(time.monotonic() - started, 1), **self.counts)
         return dict(self.counts)
 
-    async def drain_dirty(self) -> int:
+    async def due_dirty_by_vendor(self) -> Dict[str, List[Dict[str, Any]]]:
         now = time.monotonic()
-        dirty = [row for row in await self.db.pulse.list_dirty()
-                 if self.sync_failures.get(row["banana"], (0, 0.0))[1] <= now]
-        if not dirty:
-            return 0
+        lanes: Dict[str, List[Dict[str, Any]]] = {}
+        for row in await self.db.pulse.list_dirty():
+            if self.sync_failures.get(row["banana"], (0, 0.0))[1] <= now:
+                lanes.setdefault(row["vendor"], []).append(row)
+        return lanes
+
+    async def drain_dirty(self, vendor: str, dirty: List[Dict[str, Any]]) -> int:
         ranges = {
             row["banana"]: span
             for row in dirty
@@ -981,9 +985,11 @@ class PulseWatcher:
         results = await self.conductor.run_sync_cycle(bananas, command="pulse-sync", ranges=ranges)
         completed = [r.city_banana for r in results if r.status is SyncStatus.COMPLETED]
         cleared = await self.db.pulse.clear_dirty(completed, started_at)
-        backed_off = self.record_sync_outcomes(bananas, set(completed))
+        deferred = {r.city_banana for r in results if r.status is SyncStatus.DEFERRED}
+        backed_off = self.record_sync_outcomes(bananas, set(completed), deferred)
         logger.info(
             "pulse sync cycle",
+            vendor=vendor,
             dirty=len(bananas),
             targeted=len(ranges),
             completed=len(completed),
@@ -995,12 +1001,16 @@ class PulseWatcher:
         )
         return len(completed)
 
-    def record_sync_outcomes(self, bananas: List[str], completed: set) -> int:
+    def record_sync_outcomes(self, bananas: List[str], completed: set, deferred: set = frozenset()) -> int:
         """Reset completed jurisdictions, push failed ones back; returns how many are backing off."""
         now = time.monotonic()
         for banana in bananas:
             if banana in completed:
                 self.sync_failures.pop(banana, None)
+                continue
+            if banana in deferred:
+                failures = self.sync_failures.get(banana, (0, 0.0))[0]
+                self.sync_failures[banana] = (failures, now + _jittered(DEFERRED_RETRY_SECONDS))
                 continue
             failures = self.sync_failures.get(banana, (0, 0.0))[0] + 1
             delay = min(SYNC_RETRY_CEILING_SECONDS, SYNC_RETRY_FLOOR_SECONDS * 2 ** (failures - 1))
@@ -1029,14 +1039,36 @@ class PulseWatcher:
                 last_summary = time.monotonic()
             await self._sleep(SCHEDULER_TICK_SECONDS)
 
+    async def drain_all(self) -> int:
+        """Every due vendor once, concurrently (the --once path)."""
+        lanes = await self.due_dirty_by_vendor()
+        synced = await asyncio.gather(*(self.drain_dirty(v, rows) for v, rows in lanes.items()))
+        return sum(synced)
+
+    async def _drain_lane(self, vendor: str, dirty: List[Dict[str, Any]]) -> None:
+        try:
+            await self.drain_dirty(vendor, dirty)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # Intentionally broad: one lane must not stop the others
+            logger.exception("pulse sync cycle failed", vendor=vendor, error=str(exc))
+
     async def sync_loop(self) -> None:
+        # One drain per vendor, as in the sweep. A single drain over every
+        # dirty jurisdiction waited on its slowest member before taking new
+        # work, so once CivicPlus and Municode went through the paced
+        # residential tunnel (minutes per city) every other vendor's changes
+        # queued behind them: 9 syncs in 15 minutes with 178 dirty, 2026-12-09.
         while not self.shutdown.is_set():
             try:
-                await self.drain_dirty()
+                for vendor, dirty in (await self.due_dirty_by_vendor()).items():
+                    lane = self.sync_lanes.get(vendor)
+                    if lane is None or lane.done():
+                        self.sync_lanes[vendor] = asyncio.create_task(self._drain_lane(vendor, dirty))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # Intentionally broad: daemon supervision
-                logger.exception("pulse sync cycle failed", error=str(exc))
+                logger.exception("pulse sync scheduling failed", error=str(exc))
             await self._sleep(SYNC_POLL_SECONDS)
 
     async def run_forever(self) -> None:
@@ -1049,6 +1081,7 @@ class PulseWatcher:
         try:
             await self.shutdown.wait()
         finally:
-            for task in [*loops, *self.in_flight.values()]:
+            tasks = [*loops, *self.in_flight.values(), *self.sync_lanes.values()]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(*loops, *self.in_flight.values(), return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)

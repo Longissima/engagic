@@ -28,15 +28,22 @@ from vendors.adapters.parsers.router import (
     ChunkResult,
     DEFERRED,
     DOWNLOAD_FAILED,
+    ENGINE_ERROR,
+    TIMEOUT,
     ladder_for_force_method,
     summarize_runs,
 )
 from vendors.rate_limiter_async import get_rate_limiter
 from vendors.schemas import validate_meeting_output
+from vendors.network_routes import routes_via_tunnel, tunnel_listening
 from vendors.session_manager_async import AsyncSessionManager
-from exceptions import VendorHTTPError
+from exceptions import TunnelDownError, VendorBotWallError, VendorHTTPError
 
 logger = get_logger(__name__).bind(component="vendor")
+
+# Chunk outcomes that say nothing about the document: the next sync may do
+# better, so a meeting that hit one is never fingerprinted as settled.
+TRANSIENT_CHUNK_FAILURES = frozenset({DOWNLOAD_FAILED, TIMEOUT, ENGINE_ERROR})
 
 
 def _get_pdf_link_display_text(page, link_rect) -> str:
@@ -59,6 +66,22 @@ def _get_pdf_link_display_text(page, link_rect) -> str:
                     if text:
                         parts.append(text)
     return " ".join(parts) if parts else ""
+
+
+# The sync window: every sync re-reads this many days around today, so a
+# meeting is re-synced (agenda revisions, late packets, outcomes) until it ages
+# out. Downstream live-window jobs (corpus-window attachment extraction) read
+# these instead of keeping their own numbers.
+SYNC_DAYS_BACK = 28
+SYNC_DAYS_FORWARD = 28
+
+# WAF challenge pages (Cloudflare, Imperva). They arrive as a 403/503 or as a
+# 200 script shell; either way they are not content and must stop the city.
+BOT_CHALLENGE_RE = re.compile(
+    r"_Incapsula_Resource|cf-chl|challenge-platform|Verifying your browser"
+    r"|Request unsuccessful|<title>Just a moment",
+    re.I,
+)
 
 
 @dataclass
@@ -89,6 +112,17 @@ class AsyncBaseAdapter:
 
     ORIGINALS_ARCHIVE_SUPPORTED = False
 
+    # Listing fingerprints. A sync re-reads every meeting in its window, and
+    # most are byte-for-byte what we already stored; the expensive part is the
+    # per-meeting enrichment (HTML agenda, packet download, chunker) behind
+    # each listing row. An adapter that opts in fingerprints what its listing
+    # shows for a meeting (posted stamp, document links, title) and skips the
+    # enrichment when that exact fingerprint is already stored; the fetcher
+    # then skips the store as well. The version is part of every fingerprint:
+    # bump it when the enrichment changes (a parser fix, a new item source) so
+    # every stored meeting is enriched again on its next sync. None opts out.
+    LISTING_FINGERPRINT_VERSION: Optional[str] = None
+
     def __init__(
         self,
         city_slug: str,
@@ -108,6 +142,10 @@ class AsyncBaseAdapter:
         self.metrics = cast(MetricsCollector, metrics or NullMetrics())
         self._originals_only = False
         self._archive_discovery_errors = []
+        # Fingerprints of meetings stored by a clean sync; the fetcher fills it.
+        self.known_listings: frozenset = frozenset()
+        # vendor_ids whose enrichment failed transiently this fetch.
+        self._enrichment_gaps: set = set()
         self._document_acquirer = DocumentSourceAcquirer(
             self._load_document_response,
             stream_loader=self._get_archive_document,
@@ -125,11 +163,18 @@ class AsyncBaseAdapter:
         # sync funnel to archive (see _source_page); same per-fetch lifecycle.
         self.source_pages: Dict[str, Tuple[bytes, str]] = {}
         self._minutes_discovery_only = False
+        # Set when any request needed the residential tunnel: a failed sync that did,
+        # while the tunnel is down, is deferred rather than failed (pipeline/fetcher.py).
+        self.used_tunnel = False
 
         logger.info("initialized async adapter", vendor=vendor, city_slug=city_slug)
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        return await AsyncSessionManager.get_session(self.vendor)
+    async def _get_session(self, url: Optional[str] = None) -> aiohttp.ClientSession:
+        if url and await routes_via_tunnel(url):
+            self.used_tunnel = True
+            if not await tunnel_listening():
+                raise TunnelDownError("Residential tunnel is down", vendor=self.vendor, city_slug=self.slug)
+        return await AsyncSessionManager.get_session(self.vendor, url=url)
 
     # Transient aiohttp errors worth retrying. ClientConnectionError is the
     # umbrella for connection-level failures: ClientOSError (errno 104 etc.),
@@ -153,7 +198,7 @@ class AsyncBaseAdapter:
           limiter already defers)
         Permanent 4xx errors (auth, not-found, bad-request) raise immediately.
         """
-        session = await self._get_session()
+        session = await self._get_session(url)
 
         # Discovery matrices already get retried at the city-sync boundary.
         # Let those callers opt out of multiplying one dead host into three
@@ -216,7 +261,12 @@ class AsyncBaseAdapter:
 
                     error_body = await response.text()
                     self.metrics.vendor_requests.labels(vendor=self.vendor, status=f"http_{response.status}").inc()
-                    err = VendorHTTPError(
+                    error_cls = (
+                        VendorBotWallError
+                        if error_body and BOT_CHALLENGE_RE.search(error_body[:4000])
+                        else VendorHTTPError
+                    )
+                    err = error_cls(
                         f"HTTP {response.status} error",
                         vendor=self.vendor,
                         status_code=response.status,
@@ -238,7 +288,11 @@ class AsyncBaseAdapter:
                     # 5xx are usually transient (server bug, gateway hiccup,
                     # tenant-level throttle that didn't honor Retry-After).
                     # 4xx are application errors -- retrying won't help.
-                    if 500 <= response.status < 600 and attempt < max_attempts - 1:
+                    if (
+                        500 <= response.status < 600
+                        and attempt < max_attempts - 1
+                        and error_cls is not VendorBotWallError
+                    ):
                         last_error = err
                         await self._sleep_backoff(attempt)
                         continue
@@ -636,6 +690,25 @@ class AsyncBaseAdapter:
     # Concurrency helper
     # ------------------------------------------------------------------
 
+    def listing_fingerprint(self, *parts: Any) -> Optional[str]:
+        if self.LISTING_FINGERPRINT_VERSION is None:
+            return None
+        material = "\x1f".join([self.vendor, self.LISTING_FINGERPRINT_VERSION, *(str(p) for p in parts)])
+        return hashlib.sha256(material.encode()).hexdigest()
+
+    def settle_listing_fingerprints(self, meetings: List[Dict[str, Any]], outcomes: List[Any]) -> None:
+        """Keep a fingerprint only on a meeting whose enrichment ran clean:
+        one that raised or hit a transient failure is enriched again next sync."""
+        for meeting, outcome in zip(meetings, outcomes):
+            if isinstance(outcome, BaseException) or str(meeting.get("vendor_id")) in self._enrichment_gaps:
+                meeting.pop("listing_fingerprint", None)
+
+    def listing_unchanged(self, meeting: Dict[str, Any]) -> bool:
+        """True when this meeting's listing is exactly what a clean sync stored.
+        Never in originals mode: the archive needs every document every time."""
+        fingerprint = meeting.get("listing_fingerprint")
+        return bool(fingerprint) and not self._originals_only and fingerprint in self.known_listings
+
     async def _bounded_gather(
         self,
         coros,
@@ -797,6 +870,8 @@ class AsyncBaseAdapter:
     ) -> None:
         """Accumulate cascade audits per meeting; fetch_meetings() stamps them
         onto outgoing meeting dicts so they reach queue.processing_metadata."""
+        if vendor_id and result.failure_reason in TRANSIENT_CHUNK_FAILURES:
+            self._enrichment_gaps.add(str(vendor_id))
         if vendor_id:
             self._chunk_audits.setdefault(str(vendor_id), []).append({
                 **result.audit(),
@@ -1120,7 +1195,7 @@ class AsyncBaseAdapter:
 
         return items
 
-    async def fetch_meetings(self, days_back=28, days_forward=28, *, start=None, end=None, originals_only=False):
+    async def fetch_meetings(self, days_back=SYNC_DAYS_BACK, days_forward=SYNC_DAYS_FORWARD, *, start=None, end=None, originals_only=False):
         """Use the normal sync path with an optional explicit [start, end) range.
 
         Explicit boundaries are naive local calendar dates at midnight.
@@ -1137,6 +1212,7 @@ class AsyncBaseAdapter:
                 raise ValueError("Use increasing, timezone-free midnight date boundaries")
         self._originals_only = originals_only
         self._archive_discovery_errors = []
+        self._enrichment_gaps = set()
         self._explicit_range = (start, end) if start is not None else None
         try:
             result = await self._fetch_validated_meetings(days_back, days_forward)
@@ -1149,7 +1225,7 @@ class AsyncBaseAdapter:
             self._explicit_range = None
             self._originals_only = False
 
-    async def _fetch_validated_meetings(self, days_back: int = 28, days_forward: int = 28) -> FetchResult:
+    async def _fetch_validated_meetings(self, days_back: int, days_forward: int) -> FetchResult:
         """Fetch meetings, validate, return FetchResult.
 
         Returns FetchResult with success=True for valid results (even if empty).

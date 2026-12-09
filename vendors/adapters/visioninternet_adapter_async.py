@@ -39,9 +39,10 @@ from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
 from vendors.adapters.base_adapter_async import AsyncBaseAdapter, logger
+from vendors.network_routes import tunnel_listening, tunnel_proxy_url
 from pipeline.protocols import MetricsCollector
 from config import config
-from exceptions import VendorHTTPError
+from exceptions import TunnelDownError, VendorHTTPError
 
 
 class _CurlCffiResponse:
@@ -102,7 +103,7 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
             )
 
         # Residential proxy for Akamai bypass (curl_cffi with Chrome TLS fingerprint)
-        self._proxy = config.RESIDENTIAL_PROXY
+        self._proxy = tunnel_proxy_url()
         self._curl_session = None
         self._tunnel_down = False
 
@@ -134,12 +135,9 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
         if not self._proxy:
             return await super()._request(method, url, **kwargs)
 
-        # Fast-fail if we already know the tunnel is down this cycle
-        if self._tunnel_down:
-            raise VendorHTTPError(
-                "Residential proxy tunnel is down, skipping",
-                vendor=self.vendor, url=url, city_slug=self.slug,
-            )
+        self.used_tunnel = True
+        if self._tunnel_down or not await tunnel_listening():
+            raise TunnelDownError("Residential tunnel is down", vendor=self.vendor, city_slug=self.slug)
 
         session = await self._get_curl_session()
         start_time = time.time()
@@ -200,7 +198,7 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
     # ------------------------------------------------------------------
 
     async def _fetch_meetings_impl(
-        self, days_back: int = 28, days_forward: int = 28
+        self, days_back: int, days_forward: int
     ) -> List[Dict[str, Any]]:
         """Scrape calendar pages for all configured bodies, then enrich with chunker."""
         self._tunnel_down = False  # Reset for each sync cycle

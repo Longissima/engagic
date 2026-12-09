@@ -133,7 +133,7 @@ class AsyncLegistarAdapter(AsyncBaseAdapter):
     def _history_error(self, message):
         return VendorParsingError(message, vendor=self.vendor, city_slug=self.slug)
 
-    async def _fetch_meetings_impl(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_impl(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Fetch meetings via API, falling back to HTML if needed."""
         meetings = []
         try:
@@ -311,7 +311,7 @@ class AsyncLegistarAdapter(AsyncBaseAdapter):
                 return rows
             offset += len(page)
 
-    async def _fetch_meetings_api(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_api(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Fetch meetings from Legistar Web API."""
         # Build date range
         start_date_dt, end_date_dt = self._date_range(days_back, days_forward)
@@ -1104,7 +1104,7 @@ class AsyncLegistarAdapter(AsyncBaseAdapter):
         )
         return widened
 
-    async def _fetch_meetings_html(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_html(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Fetch meetings by scraping HTML calendar (fallback)."""
         # Try common Legistar calendar URL patterns
         calendar_urls = [

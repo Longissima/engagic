@@ -15,7 +15,7 @@ Wants=postgresql.service
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/engagic
-ExecStart=/root/.local/bin/uv run python scripts/backfill_corpus_attachments.py --lookback-days 14 --forward-days 45 --skip-filtered --limit 2000 --concurrency 3
+ExecStart=/root/.local/bin/uv run python scripts/backfill_corpus_attachments.py --sync-window --skip-filtered --limit 2000 --concurrency 3
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONPATH=/opt/engagic

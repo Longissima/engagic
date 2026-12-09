@@ -14,10 +14,11 @@ from asyncpg.exceptions import DeadlockDetectedError, SerializationError
 from database.db_postgres import Database
 from database.models import Jurisdiction
 from database.repositories_async.jurisdictions import JurisdictionSyncStats
-from exceptions import VendorError
+from exceptions import VendorBotWallError, VendorError
 from vendors.adapters.base_adapter_async import FetchResult
 from vendors.adapters.parsers.router import seed_city_hints
 from vendors.factory import get_async_adapter, VENDOR_ADAPTERS
+from vendors.network_routes import tunnel_listening
 from vendors.rate_limiter_async import get_rate_limiter
 from config import config, get_logger
 from pipeline.protocols import MetricsCollector, NullMetrics
@@ -55,6 +56,27 @@ class SyncStatus(Enum):
     FAILED = "failed"
     SKIPPED = "skipped"
     CANCELLED = "cancelled"
+    # The transport it needed (the residential tunnel) was down: nothing is known about
+    # the jurisdiction, so it is retried when the transport returns and never backs off.
+    DEFERRED = "deferred"
+
+
+# A deferred jurisdiction keeps its failure count and is retried on this fixed delay by
+# pulse and the sweep; the tunnel probe (vendors/network_routes.tunnel_listening) decides
+# whether the next attempt runs or defers again.
+DEFERRED_RETRY_SECONDS = 300
+
+
+async def _defer_if_tunnel_down(result: "SyncResult", adapter) -> "SyncResult":
+    """A failed sync whose adapter needed the residential tunnel, while the tunnel is
+    down, says nothing about the jurisdiction: defer it. Judged from the tunnel itself,
+    not the error text, since adapters wrap connection failures in their own errors
+    (CivicPlus reports 'agenda discovery failed transiently'). Until 2026-12-09 each
+    outage pushed every tunneled jurisdiction toward the 6h retry ceiling."""
+    if result.status is SyncStatus.FAILED and adapter.used_tunnel and not await tunnel_listening():
+        result.status = SyncStatus.DEFERRED
+        logger.warning("sync deferred: residential tunnel down", city=result.city_banana)
+    return result
 
 
 @dataclass
@@ -74,8 +96,9 @@ class SyncResult:
 # FAILED is sticky (any failed pass degrades the aggregate). PENDING/IN_PROGRESS
 # shouldn't appear in merged results but rank lowest for safety.
 _STATUS_SEVERITY = {
-    SyncStatus.CANCELLED: 4,
-    SyncStatus.FAILED: 3,
+    SyncStatus.CANCELLED: 5,
+    SyncStatus.FAILED: 4,
+    SyncStatus.DEFERRED: 3,
     SyncStatus.COMPLETED: 2,
     SyncStatus.SKIPPED: 1,
     SyncStatus.IN_PROGRESS: 0,
@@ -147,43 +170,6 @@ class Fetcher:
         else:
             self._shutdown_event.clear()
 
-    async def sync_all(self) -> List[SyncResult]:
-        """Sync all active jurisdictions due for refresh.
-
-        Loads adaptive scheduling inputs once, filters jurisdictions that are
-        not due, then enters the same canonical vendor-parallel path used by
-        explicit targets.
-        """
-        start_time = time.time()
-        self.failed_cities.clear()
-        await self._ensure_chunker_hints()
-
-        cities = await self.db.jurisdictions.get_all_cities(status="active")
-        logger.info("starting full sync", candidate_count=len(cities))
-
-        sync_stats = await self.db.jurisdictions.get_city_sync_stats(
-            [city.banana for city in cities]
-        )
-
-        due_cities: List[Jurisdiction] = []
-        skipped_not_due = 0
-        for city in cities:
-            if not await self._should_sync_city(
-                city, sync_stats.get(city.banana, JurisdictionSyncStats())
-            ):
-                skipped_not_due += 1
-                continue
-            due_cities.append(city)
-
-        if skipped_not_due:
-            logger.info("cities skipped - not due for sync", skipped_count=skipped_not_due)
-
-        return await self._sync_resolved_cities(
-            due_cities,
-            sync_stats=sync_stats,
-            start_time=start_time,
-        )
-
     async def sync_cities(
         self,
         city_bananas: List[str],
@@ -217,30 +203,7 @@ class Fetcher:
                 continue
             cities.append(city)
 
-        return await self._sync_resolved_cities(
-            cities,
-            initial_results=results,
-            start_time=start_time,
-            ranges=ranges,
-        )
-
-    async def _sync_resolved_cities(
-        self,
-        cities: List[Jurisdiction],
-        *,
-        initial_results: Optional[List[SyncResult]] = None,
-        sync_stats: Optional[Dict[str, JurisdictionSyncStats]] = None,
-        start_time: Optional[float] = None,
-        ranges: Optional[Dict[str, DateRange]] = None,
-    ) -> List[SyncResult]:
-        """Run the canonical vendor-parallel path for resolved jurisdictions.
-
-        Both full-sync and explicitly targeted CLI/daemon calls converge here,
-        so target resolution never forces a second round of point lookups.
-        """
-        start_time = start_time if start_time is not None else time.time()
         by_vendor: Dict[str, List[Jurisdiction]] = {}
-        results = list(initial_results or [])
         for city in cities:
             if city.vendor not in VENDOR_ADAPTERS:
                 logger.debug(
@@ -252,10 +215,9 @@ class Fetcher:
                 continue
             by_vendor.setdefault(city.vendor, []).append(city)
 
-        if sync_stats is None:
-            sync_stats = await self.db.jurisdictions.get_city_sync_stats(
-                list(dict.fromkeys(city.banana for city in cities))
-            )
+        sync_stats = await self.db.jurisdictions.get_city_sync_stats(
+            list(dict.fromkeys(city.banana for city in cities))
+        )
 
         total_supported = sum(len(v) for v in by_vendor.values())
         logger.info(
@@ -428,6 +390,8 @@ class Fetcher:
         try:
             logger.info("starting sync", city=city.banana, vendor=vendor, slug=slug)
             result.status = SyncStatus.IN_PROGRESS
+            if adapter.LISTING_FINGERPRINT_VERSION is not None:
+                adapter.known_listings = await self.db.meetings.listing_fingerprints(city.banana)
 
             try:
                 fetch_result: FetchResult = await _fetch_for_sync(adapter, city, date_range)
@@ -437,7 +401,7 @@ class Fetcher:
                 result.error_message = str(e)
                 self.metrics.vendor_requests.labels(vendor=vendor, status='error').inc()
                 self.metrics.record_error('vendor', e)
-                return result
+                return await _defer_if_tunnel_down(result, adapter)
 
             if not fetch_result.success:
                 logger.error(
@@ -447,10 +411,14 @@ class Fetcher:
                     error=fetch_result.error,
                     error_type=fetch_result.error_type
                 )
+                if fetch_result.error_type == VendorBotWallError.__name__:
+                    # Surface the bot wall to the retry loop, which must not retry it.
+                    raise VendorBotWallError(fetch_result.error or "bot wall", vendor=vendor,
+                                             city_slug=city.slug)
                 result.status = SyncStatus.FAILED
                 result.error_message = f"Adapter failed: {fetch_result.error}"
                 self.metrics.vendor_requests.labels(vendor=vendor, status='adapter_error').inc()
-                return result
+                return await _defer_if_tunnel_down(result, adapter)
 
             all_meetings = fetch_result.meetings
             activation_pending = bool(all_meetings) and not (
@@ -467,8 +435,10 @@ class Fetcher:
             matters_tracked_count = 0
             matters_duplicate_count = 0
             skipped_meetings = 0
+            unchanged_meetings = 0
             interrupted = False
             stored_meeting_ids: List[str] = []
+            settled_listings: List[Tuple[str, str]] = []
 
             logger.info("storing meetings", city=city.banana, vendor=vendor, meeting_count=len(all_meetings))
             for i, meeting_dict in enumerate(all_meetings):
@@ -479,6 +449,12 @@ class Fetcher:
                     logger.warning("processing stopped - is_running flag is false")
                     interrupted = True
                     break
+
+                if meeting_dict.get("listing_unchanged"):
+                    # Its listing is exactly what a clean sync stored: the
+                    # adapter skipped enrichment, so there is nothing to write.
+                    unchanged_meetings += 1
+                    continue
 
                 stored_meeting, storage_stats = await self.meeting_sync.sync_meeting(
                     meeting_dict,
@@ -496,16 +472,21 @@ class Fetcher:
 
                 processed_count += 1
                 stored_meeting_ids.append(stored_meeting.id)
+                if meeting_dict.get("listing_fingerprint"):
+                    settled_listings.append((stored_meeting.id, meeting_dict["listing_fingerprint"]))
                 items_stored_count += storage_stats.get('items_stored', 0)
                 matters_tracked_count += storage_stats.get('matters_tracked', 0)
                 matters_duplicate_count += storage_stats.get('matters_duplicate', 0)
+
+            await self.db.meetings.set_listing_fingerprints(settled_listings)
 
             if not interrupted:
                 # Stage 1: the original of everything these meetings name,
                 # through this adapter's rate-limited transport. A passenger:
                 # archival trouble never changes the sync's outcome.
                 try:
-                    await self.meeting_sync.archive_sources(all_meetings, city, adapter)
+                    await self.meeting_sync.archive_sources(
+                        [m for m in all_meetings if not m.get("listing_unchanged")], city, adapter)
                     # What was just archived now resolves for these meetings' items.
                     await self.db.document_blobs.refresh_meeting_documents(stored_meeting_ids)
                 except Exception as e:
@@ -535,7 +516,7 @@ class Fetcher:
             self.metrics.items_extracted.labels(city=city.banana, vendor=vendor).inc(items_stored_count)
             self.metrics.matters_tracked.labels(city=city.banana).inc(matters_tracked_count)
 
-            logger.info("sync complete", city=city.banana, vendor=vendor, meetings=processed_count, skipped_meetings=skipped_meetings, items=items_stored_count, new_matters=matters_tracked_count, duplicate_matters=matters_duplicate_count, duration_seconds=round(result.duration_seconds, 1))
+            logger.info("sync complete", city=city.banana, vendor=vendor, meetings=processed_count, skipped_meetings=skipped_meetings, unchanged_meetings=unchanged_meetings, items=items_stored_count, new_matters=matters_tracked_count, duplicate_matters=matters_duplicate_count, duration_seconds=round(result.duration_seconds, 1))
 
         except (VendorError, asyncio.TimeoutError, aiohttp.ClientError) as e:
             result.status = SyncStatus.FAILED
@@ -544,7 +525,7 @@ class Fetcher:
             self.metrics.vendor_requests.labels(vendor=vendor, status='error').inc()
             self.metrics.record_error(component="fetcher", error=e)
             logger.error("sync failed", city=city.banana, vendor=vendor, duration_seconds=round(result.duration_seconds, 1), error=str(e))
-        return result
+        return await _defer_if_tunnel_down(result, adapter)
 
     async def _sync_vendor_with_retry(
         self,
@@ -574,9 +555,13 @@ class Fetcher:
                     return result
                 if result.status == SyncStatus.SKIPPED:
                     return result
-                if result.status == SyncStatus.CANCELLED:
+                if result.status in (SyncStatus.CANCELLED, SyncStatus.DEFERRED):
                     return result
                 last_error = result.error_message or "Sync failed"
+            except VendorBotWallError as e:
+                # Retrying into a WAF challenge only deepens the block.
+                logger.warning("vendor bot wall, not retrying", city=city.name, vendor=vendor, error=str(e))
+                return SyncResult(city_banana=city.banana, status=SyncStatus.FAILED, error_message=str(e))
             except (
                 VendorError,
                 asyncio.TimeoutError,
@@ -656,37 +641,6 @@ class Fetcher:
                 error=str(e),
             )
         return result
-
-    async def _should_sync_city(
-        self,
-        city: Jurisdiction,
-        stats: Optional[JurisdictionSyncStats] = None,
-    ) -> bool:
-        """Determine if city needs syncing based on activity patterns."""
-        try:
-            if stats is None:
-                stats = (
-                    await self.db.jurisdictions.get_city_sync_stats([city.banana])
-                ).get(city.banana, JurisdictionSyncStats())
-            recent_meetings = stats.recent_meetings
-            last_sync = stats.last_synced_at
-
-            if not last_sync:
-                return True
-
-            hours_since_sync = (datetime.now() - last_sync).total_seconds() / 3600
-
-            # Adaptive scheduling: high activity = 12h, medium = 24h, low = weekly
-            if recent_meetings >= 8:
-                return hours_since_sync >= 12
-            elif recent_meetings >= 4:
-                return hours_since_sync >= 24
-            else:
-                return hours_since_sync >= 168
-
-        except (AttributeError, TypeError) as e:
-            logger.warning("error checking sync schedule", city=city.banana, error=str(e))
-            return True
 
     async def _prioritize_cities(
         self,

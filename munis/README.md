@@ -18,7 +18,6 @@ Target lists for `run.sh sync|process|sync-and-process`. A list has one banana p
 |---|---|---|
 | `knowns` / `processed` | `processed.txt` | active non-school jurisdictions with at least one summary; the routine target |
 | `all` | `all.txt` | every active jurisdiction with a meeting; the onboarding pass that earns new ones a first summary |
-| `unpulsed` | `unpulsed.txt` | active jurisdictions that pulse is not watching or has not probed cleanly in a day, plus all of BoardBook; the daily sweep |
 | `schools` | `school-districts.txt` | active school districts |
 
 ## Hand-made

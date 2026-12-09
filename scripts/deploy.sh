@@ -1,16 +1,17 @@
 #!/bin/bash
-# engagic deployment script - API and fetcher management
+# engagic deployment script - API, sync daemons, and operator commands
 set -e
 
 APP_DIR="/opt/engagic"
 VENV_DIR="/opt/engagic/.venv"
 API_SERVICE="engagic-api"
 API_SERVICE_FILE="/etc/systemd/system/${API_SERVICE}.service"
-FETCHER_SERVICE="engagic-fetcher"
-FETCHER_SERVICE_FILE="/etc/systemd/system/${FETCHER_SERVICE}.service"
+# Always-on sync writers (units tracked in deploy/systemd). They are stopped
+# around schema migrations and restarted on deploy so they load new code.
+SYNC_SERVICES="engagic-pulse engagic-sweep"
 PROCESSOR_SERVICE="engagic-processor"
 MIGRATIONS_CHECKED=false
-MIGRATION_FETCHER_WAS_ACTIVE=false
+MIGRATION_STOPPED_SYNC=""
 
 # Colors for output
 RED='\033[0;31m'
@@ -65,7 +66,7 @@ load_env() {
 }
 
 list_migration_worker_blockers() {
-    local include_fetcher="${1:-true}"
+    local include_sync="${1:-true}"
     local process_sessions
 
     process_sessions=$(list_process_sessions)
@@ -75,16 +76,20 @@ list_migration_worker_blockers() {
     if systemctl is-active --quiet "$PROCESSOR_SERVICE"; then
         echo "systemd service: $PROCESSOR_SERVICE"
     fi
-    if [ "$include_fetcher" = true ] && systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        echo "systemd service: $FETCHER_SERVICE"
+    if [ "$include_sync" = true ]; then
+        for svc in $SYNC_SERVICES; do
+            if systemctl is-active --quiet "$svc"; then
+                echo "systemd service: $svc"
+            fi
+        done
     fi
 }
 
 assert_migration_workers_quiescent() {
-    local include_fetcher="${1:-true}"
+    local include_sync="${1:-true}"
     local blockers
 
-    blockers=$(list_migration_worker_blockers "$include_fetcher")
+    blockers=$(list_migration_worker_blockers "$include_sync")
     if [ -n "$blockers" ]; then
         warn "Database migrations deferred while pipeline workers are active:"
         echo "$blockers" | sed 's/^/  /'
@@ -102,8 +107,8 @@ mark_if_schema_current() {
     fi
 }
 
-quiesce_fetcher_for_migrations() {
-    MIGRATION_FETCHER_WAS_ACTIVE=false
+quiesce_sync_for_migrations() {
+    MIGRATION_STOPPED_SYNC=""
     if [ "$MIGRATIONS_CHECKED" = true ]; then
         return
     fi
@@ -112,15 +117,43 @@ quiesce_fetcher_for_migrations() {
         return
     fi
 
-    # Refuse before touching the managed fetcher when a manual or separately
+    # Refuse before touching the sync daemons when a manual or separately
     # managed processor worker would block the migration anyway.
     assert_migration_workers_quiescent false
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        MIGRATION_FETCHER_WAS_ACTIVE=true
-        log "Stopping fetcher before database migrations..."
-        systemctl stop "$FETCHER_SERVICE"
-        log "Fetcher quiesced for database migrations"
-    fi
+    for svc in $SYNC_SERVICES; do
+        if systemctl is-active --quiet "$svc"; then
+            log "Stopping $svc before database migrations..."
+            systemctl stop "$svc"
+            MIGRATION_STOPPED_SYNC="$MIGRATION_STOPPED_SYNC $svc"
+        fi
+    done
+}
+
+restore_sync_services() {
+    for svc in $MIGRATION_STOPPED_SYNC; do
+        log "Restarting $svc after migrations..."
+        systemctl start "$svc"
+    done
+}
+
+# Restart every enabled sync daemon so it loads the deployed code; this also
+# brings back any that quiesce_sync_for_migrations stopped.
+restart_sync_services() {
+    for svc in $SYNC_SERVICES; do
+        if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+            log "Restarting $svc..."
+            systemctl restart "$svc"
+        fi
+    done
+}
+
+stop_sync_services() {
+    for svc in $SYNC_SERVICES; do
+        if systemctl is-active --quiet "$svc"; then
+            log "Stopping $svc..."
+            systemctl stop "$svc"
+        fi
+    done
 }
 
 run_migrations() {
@@ -204,45 +237,6 @@ EOF
     log "API systemd service file created"
 }
 
-create_fetcher_service() {
-    log "Creating systemd service file for fetcher..."
-
-    cat > "$FETCHER_SERVICE_FILE" << EOF
-[Unit]
-Description=Engagic Fetcher (Auto City Sync)
-After=network.target
-Wants=network.target
-
-[Service]
-Type=simple
-User=engagic
-Group=engagic
-WorkingDirectory=$APP_DIR
-ExecStart=$VENV_DIR/bin/uv run python -m pipeline.conductor fetcher
-Restart=always
-RestartSec=60
-StandardOutput=journal
-StandardError=journal
-
-# Environment
-Environment=PYTHONPATH=$APP_DIR
-EnvironmentFile=-$APP_DIR/.env
-
-# Resource limits
-LimitNOFILE=65536
-
-# Security
-NoNewPrivileges=yes
-PrivateTmp=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    systemctl daemon-reload
-    log "Fetcher systemd service file created"
-}
-
 
 # API Management
 start_api_service() {
@@ -296,78 +290,10 @@ restart_api_service() {
 }
 
 restart_api() {
-    quiesce_fetcher_for_migrations
-    local restore_fetcher="$MIGRATION_FETCHER_WAS_ACTIVE"
-
+    quiesce_sync_for_migrations
     run_migrations
     restart_api_service
-    if [ "$restore_fetcher" = true ]; then
-        start_fetcher_service
-    fi
-}
-
-# Fetcher Management
-start_fetcher_service() {
-    if [ ! -f "$FETCHER_SERVICE_FILE" ]; then
-        create_fetcher_service
-    fi
-
-    log "Starting fetcher service..."
-    systemctl enable "$FETCHER_SERVICE"
-
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        warn "Fetcher already running, restarting..."
-        systemctl restart "$FETCHER_SERVICE"
-    else
-        systemctl start "$FETCHER_SERVICE"
-    fi
-
-    sleep 2
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        log "Fetcher started successfully"
-        log "Fetcher logs: journalctl -u $FETCHER_SERVICE -f"
-    else
-        error "Failed to start fetcher"
-    fi
-}
-
-start_fetcher() {
-    quiesce_fetcher_for_migrations
-    run_migrations
-    start_fetcher_service
-}
-
-stop_fetcher() {
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        log "Stopping fetcher..."
-        systemctl stop "$FETCHER_SERVICE"
-        log "Fetcher stopped"
-    else
-        warn "Fetcher not running"
-    fi
-}
-
-restart_fetcher_service() {
-    # Create service file if doesn't exist
-    if [ ! -f "$FETCHER_SERVICE_FILE" ]; then
-        create_fetcher_service
-    fi
-
-    log "Restarting fetcher..."
-    systemctl enable "$FETCHER_SERVICE" 2>/dev/null || true
-    systemctl restart "$FETCHER_SERVICE"
-    sleep 2
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        log "Fetcher restarted successfully"
-    else
-        error "Failed to restart fetcher"
-    fi
-}
-
-restart_fetcher() {
-    quiesce_fetcher_for_migrations
-    run_migrations
-    restart_fetcher_service
+    restore_sync_services
 }
 
 # Background Process Management (Manual Commands Only)
@@ -376,8 +302,8 @@ kill_background_processes() {
 
     local was_running=false
     # Broader pattern to catch ALL engagic processes:
-    # - engagic-daemon, engagic-conductor, engagic-*
-    # - pipeline.conductor, pipeline.processor, pipeline.fetcher, pipeline.analyzer
+    # - engagic-conductor, engagic-*
+    # - pipeline.conductor, pipeline.processor, pipeline.analyzer
     local PATTERN="engagic-|pipeline\.|/opt/engagic.*python"
 
     # Check for ANY running processes
@@ -408,18 +334,19 @@ kill_background_processes() {
     fi
 }
 
-# Combined operations. The fetcher is opt-in (start-fetch): sync runs from
-# operator commands and cron, and bundling it here re-enabled a unit that
-# crash-looped ~14k times on a stale ExecStart (2026-10-14..23).
+# Combined operations. Sync daemons are enabled units; start/restart only
+# touch the ones already enabled, never enable a unit (a bundled enable once
+# crash-looped a stale fetcher unit ~14k times, 2026-10-14..23).
 start_all() {
-    quiesce_fetcher_for_migrations
+    quiesce_sync_for_migrations
     run_migrations
     start_api_service
+    restore_sync_services
 }
 
 stop_all() {
     stop_api
-    stop_fetcher
+    stop_sync_services
     # Manual screen jobs are independent, resumable operator work. Service
     # management must never kill them implicitly; use kill-process (scoped)
     # or the explicit legacy `kill` command when that is truly intended.
@@ -432,14 +359,10 @@ stop_all() {
 }
 
 restart_all() {
-    quiesce_fetcher_for_migrations
-    local restore_fetcher="$MIGRATION_FETCHER_WAS_ACTIVE"
-
+    quiesce_sync_for_migrations
     run_migrations
     restart_api_service
-    if [ "$restore_fetcher" = true ]; then
-        start_fetcher_service
-    fi
+    restart_sync_services
 }
 
 status_all() {
@@ -459,15 +382,18 @@ status_all() {
 
     echo ""
 
-    # Fetcher status
-    echo -e "${BLUE}Fetcher Status:${NC}"
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        echo -e "${GREEN}  Running${NC}"
-        echo "  Logs: journalctl -u $FETCHER_SERVICE -f"
-        systemctl status "$FETCHER_SERVICE" --no-pager | grep -E "Active:|Main PID:" | sed 's/^/  /'
-    else
-        echo -e "${YELLOW}  Not running${NC}"
-    fi
+    # Sync daemons
+    for svc in $SYNC_SERVICES; do
+        echo -e "${BLUE}${svc}:${NC}"
+        if systemctl is-active --quiet "$svc"; then
+            echo -e "${GREEN}  Running${NC}"
+            echo "  Logs: journalctl -u $svc -f"
+            systemctl status "$svc" --no-pager | grep -E "Active:|Main PID:" | sed 's/^/  /'
+        else
+            echo -e "${YELLOW}  Not running${NC}"
+        fi
+        echo ""
+    done
 
     echo ""
 
@@ -551,12 +477,14 @@ test_services() {
         warn "✗ Search endpoint"
     fi
     
-    # Check fetcher
-    if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-        log "✓ Fetcher service"
-    else
-        warn "✗ Fetcher service"
-    fi
+    # Check sync daemons
+    for svc in $SYNC_SERVICES; do
+        if systemctl is-active --quiet "$svc"; then
+            log "✓ $svc"
+        else
+            warn "✗ $svc"
+        fi
+    done
 
     log "Service tests complete"
 }
@@ -646,19 +574,6 @@ resolve_targets() {
                 "every active jurisdiction with at least one meeting (periodic onboarding pass)" \
                 "SELECT j.banana FROM jurisdictions j
                  WHERE j.status = 'active' AND EXISTS (SELECT 1 FROM meetings m WHERE m.banana = j.banana)
-                 ORDER BY j.banana"
-            return ;;
-        unpulsed)
-            # Pulse (engagic-pulse) keeps the rest current; a watched row that
-            # has not probed cleanly in a day falls back here. BoardBook is
-            # excluded from pulse (flapping search index) so it always lands here.
-            regenerate_list unpulsed.txt \
-                "active jurisdictions with meetings that pulse is not watching (daily sweep)" \
-                "SELECT j.banana FROM jurisdictions j
-                 WHERE j.status = 'active' AND EXISTS (SELECT 1 FROM meetings m WHERE m.banana = j.banana)
-                   AND NOT EXISTS (SELECT 1 FROM jurisdiction_pulse p WHERE p.banana = j.banana
-                                   AND p.usable AND p.checked_at > NOW() - INTERVAL '1 day'
-                                   AND j.vendor <> 'boardbook')
                  ORDER BY j.banana"
             return ;;
         schools|schooldistricts)
@@ -852,11 +767,6 @@ sync_and_process() {
     uv run engagic-conductor sync-and-process "$TARGETS"
 }
 
-process_unprocessed() {
-    load_env
-    uv run engagic-conductor full-sync
-}
-
 preview_queue() {
     load_env
     uv run engagic-conductor preview-queue "${1:-}"
@@ -937,11 +847,6 @@ LIMIT 20;
     journalctl -u engagic-api --no-pager --since "2024-01-01" 2>/dev/null \
         | grep -oP 'POST /api/search "\K[^"]+' \
         | sort | uniq -c | sort -rn | head -20
-}
-
-sync_watchlist() {
-    load_env
-    uv run engagic-conductor sync-watchlist
 }
 
 process_watchlist() {
@@ -1103,10 +1008,9 @@ show_help() {
     echo ""
     echo "Individual (use 'start api' or 'start-api'):"
     echo "  start-api, stop-api, restart-api"
-    echo "  start-fetch, stop-fetch, restart-fetch"
     echo ""
     echo "Logs (use 'logs api' or 'logs-api'):"
-    echo "  logs-api, logs-fetch, logs"
+    echo "  logs-api, logs-sync, logs"
     echo ""
     echo "Deployment:"
     echo "  setup                     - Install dependencies"
@@ -1136,17 +1040,14 @@ show_help() {
     echo "                                  state code (GA), @file path, comma-separated; OR a shortcut:"
     echo "                                    <name>   -> munis/<name>.txt   (e.g. processed, bay-area)"
     echo "                                    knowns   -> munis/processed.txt"
-    echo "                                    unpulsed -> active jurisdictions pulse is not watching (daily cron)"
     echo "                                    schools  -> all active type='school_district' (from DB)"
     echo "    process TARGETS           - Process in a named screen (survives SSH disconnect; run several at once)."
     echo "    sync-and-process TARGETS  - Fetch + process. Same TARGETS as sync."
     echo "    attach [NAME]             - Reattach to a process session (lists them if NAME omitted and >1 running)"
     echo "    kill-process [NAME|all]   - Stop a process session (or 'all'; lists them if NAME omitted and >1 running)"
-    echo "    process-unprocessed       - Process all unprocessed meetings in queue"
     echo ""
     echo "  Watchlist:"
     echo "    preview-watchlist              - Show cities users are watching"
-    echo "    sync-watchlist                 - Fetch + process watchlist cities"
     echo "    process-watchlist              - Process queued jobs for watchlist cities"
     echo ""
     echo "  Preview & Inspection:"
@@ -1173,7 +1074,7 @@ show_help() {
 # Main command handling
 # Support both "restart-api" and "restart api" syntax
 COMMAND="${1:-help}"
-if [ -n "$2" ] && [[ "$1" =~ ^(start|stop|restart|logs)$ ]] && [[ "$2" =~ ^(api|fetch)$ ]]; then
+if [ -n "$2" ] && [[ "$1" =~ ^(start|stop|restart|logs)$ ]] && [[ "$2" =~ ^(api|sync)$ ]]; then
     COMMAND="$1-$2"
     # Shift arguments so $2 becomes $1, $3 becomes $2, etc.
     shift
@@ -1190,9 +1091,6 @@ case "$COMMAND" in
     start-api)      start_api ;;
     stop-api)       stop_api ;;
     restart-api)    restart_api ;;
-    start-fetch)    start_fetcher ;;
-    stop-fetch)     stop_fetcher ;;
-    restart-fetch)  restart_fetcher ;;
     kill)           kill_background_processes ;;
 
     # Status and logs
@@ -1211,13 +1109,9 @@ case "$COMMAND" in
             fi
         fi
         ;;
-    logs-fetch)
-        if systemctl is-active --quiet "$FETCHER_SERVICE"; then
-            log "Streaming fetcher logs (Ctrl+C to exit)..."
-            journalctl -u engagic-fetcher -n 200 -f --no-pager
-        else
-            warn "Fetcher not running via systemd"
-        fi
+    logs-sync)
+        log "Streaming pulse + sweep logs (Ctrl+C to exit)..."
+        journalctl -u engagic-pulse -u engagic-sweep -n 200 -f --no-pager
         ;;
     logs)
         log "Showing all engagic logs (Ctrl+C to exit)..."
@@ -1260,11 +1154,9 @@ case "$COMMAND" in
     sync-and-process)    sync_and_process "$2" ;;
     attach)              attach_process "$2" ;;
     kill-process)        kill_process "$2" ;;
-    process-unprocessed) process_unprocessed ;;
 
     # Watchlist and users
     preview-watchlist)   preview_watchlist ;;
-    sync-watchlist)      sync_watchlist ;;
     process-watchlist)   process_watchlist ;;
     users)               users ;;
 

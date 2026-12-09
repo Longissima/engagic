@@ -39,6 +39,7 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
 
     MINUTES_DISCOVERY_SUPPORTED = True
     ORIGINALS_ARCHIVE_SUPPORTED = True
+    LISTING_FINGERPRINT_VERSION = "1"
 
     def __init__(self, city_slug: str, metrics: Optional[MetricsCollector] = None):
         super().__init__(city_slug, vendor="civicplus", metrics=metrics)
@@ -210,10 +211,15 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         controls fail explicitly rather than turning a partial table into coverage.
         Cache parsed years only during archival; normal sync always sees revisions.
         """
-        # Preserve the proven current-year normal sync path. Only historical
-        # ranges (or originals mode) need category/year enumeration.
-        if (not self._originals_only and not getattr(self, '_explicit_range', None)
-                and start_date.year == end_date.year == datetime.now().year):
+        # The AgendaCenter page itself lists each category's whole current year
+        # plus next-year agendas already posted (Maricopa's page carried 8 links
+        # dated 2027 on 2026-12-09), so any window starting this year reads from
+        # it: the normal sync window crossing New Year and pulse's targeted
+        # ranges included. Only a range reaching into a past year (or originals
+        # mode) needs category/year enumeration, about two POSTs per category.
+        # Requiring start and end in the same year sent every December sync
+        # down that path (~80 requests a city) and into per-category HTTP 500s.
+        if not self._originals_only and start_date.year >= datetime.now().year:
             return self._extract_meeting_links(soup, agenda_url)
         categories = {}
         for checkbox in soup.select('input[name="chkCategoryID"]'):
@@ -356,7 +362,7 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         if meeting.get('vendor_id') in self._archive_html:
             meeting['raw_agenda_html'] = self._archive_html.pop(meeting['vendor_id'])
 
-    async def _fetch_meetings_impl(self, days_back: int = 28, days_forward: int = 28) -> List[Dict[str, Any]]:
+    async def _fetch_meetings_impl(self, days_back: int, days_forward: int) -> List[Dict[str, Any]]:
         """Scrape AgendaCenter HTML and filter meetings by date range."""
         start_date, end_date = self._date_range(days_back, days_forward)
 
@@ -433,13 +439,19 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                     for _ in range(min(3, len(deduped))):
                         group.create_task(select_worker())
             elif not self._minutes_discovery_only:
-                pdf_tasks = [
-                    self._try_parse_packet_items(meeting)
-                    for meeting in deduped
+                for meeting in deduped:
+                    if self.listing_unchanged(meeting):
+                        meeting["listing_unchanged"] = True
+                to_enrich = [
+                    meeting for meeting in deduped
                     if meeting.get("packet_url") and not meeting.get("items")
+                    and not meeting.get("listing_unchanged")
                 ]
-                if pdf_tasks:
-                    await self._bounded_gather(pdf_tasks, max_concurrent=4, return_exceptions=True)
+                if to_enrich:
+                    outcomes = await self._bounded_gather(
+                        [self._try_parse_packet_items(meeting) for meeting in to_enrich],
+                        max_concurrent=4, return_exceptions=True)
+                    self.settle_listing_fingerprints(to_enrich, outcomes)
 
             logger.info(
                 "filtered meetings in date range",
@@ -448,6 +460,7 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                 count=len(deduped),
                 before_dedupe=len(results),
                 with_items=sum(1 for m in deduped if m.get("items")),
+                unchanged=sum(1 for m in deduped if m.get("listing_unchanged")),
                 start_date=str(start_date.date()),
                 end_date=str(end_date.date())
             )
@@ -639,6 +652,18 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                     entry = {"url": absolute_url, "title": text}
                     if body_name:
                         entry["body_name"] = body_name
+                    # The same content pulse's CivicPlus signal fingerprints:
+                    # the heading's "Posted <time>" stamp moves on a repost and
+                    # the row's links move when a packet or minutes land. Row
+                    # and anchor ids are left out; they vary between renders.
+                    heading_tag = td.find(["h3", "h4"])
+                    fingerprint = self.listing_fingerprint(
+                        re.sub(r"\s+", " ", heading_tag.get_text(" ", strip=True)) if heading_tag else "",
+                        body_name or "", text,
+                        *sorted({a["href"] for a in row.find_all("a", href=True)}),
+                    )
+                    if fingerprint:
+                        entry["listing_fingerprint"] = fingerprint
                     # The same row pairs the agenda with its minutes document
                     # (posted after the meeting); ViewFile/Minutes serves the PDF
                     minutes_link = row.find(
@@ -752,6 +777,9 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         minutes_url = link_data.get("minutes_url")
         if minutes_url:
             result["minutes_url"] = minutes_url
+
+        if link_data.get("listing_fingerprint"):
+            result["listing_fingerprint"] = link_data["listing_fingerprint"]
 
         return result
 
@@ -888,8 +916,13 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
         stable_params = {k: v for k, v in query_params.items()
                         if k.lower() not in tracking_params}
 
-        # Build canonical URL for hashing
-        canonical = f"{parsed.netloc}{parsed.path}"
+        # The host is part of the hash, so a tenant that moves domains would mint a
+        # new id for every meeting it already has. `id_host` in civicplus_sites.json
+        # records the host its ids were minted under; set it to the old host
+        # whenever a jurisdiction that has meetings gets a new domain. Hashing
+        # without the host would be cleaner but would re-mint every existing id.
+        host = self._site_config.get("id_host") or parsed.netloc
+        canonical = f"{host}{parsed.path}"
         if stable_params:
             sorted_params = sorted(stable_params.items())
             canonical += "?" + "&".join(f"{k}={v[0]}" for k, v in sorted_params)
@@ -1099,8 +1132,11 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
             return items
 
         except Exception as e:
-            if self._originals_only and not (isinstance(e, VendorHTTPError) and e.status_code in {400, 404, 410}):
+            settled = isinstance(e, VendorHTTPError) and e.status_code in {400, 404, 410}
+            if self._originals_only and not settled:
                 raise
+            if not settled and vendor_id:
+                self._enrichment_gaps.add(str(vendor_id))
             logger.debug(
                 "html agenda parse failed",
                 vendor="civicplus",

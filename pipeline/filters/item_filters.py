@@ -1,4 +1,6 @@
-"""Item filtering - store everything, filter at processing time"""
+"""Item filtering - store everything; sync applies the code-only verdicts as items
+land (database.repositories_async.items.refresh_filter_verdicts), the processor
+re-judges when it runs."""
 
 import hashlib
 import re

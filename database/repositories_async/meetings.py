@@ -1,7 +1,7 @@
 """Async MeetingRepository for meeting operations."""
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from asyncpg import Connection
 
@@ -42,6 +42,23 @@ class MeetingRepository(BaseRepository):
                     processing_time = COALESCE(EXCLUDED.processing_time, meetings.processing_time),
                     committee_id = COALESCE(EXCLUDED.committee_id, meetings.committee_id),
                     updated_at = CURRENT_TIMESTAMP
+                -- Every sync pass re-stores every meeting in its window; write only
+                -- when a column would change, so updated_at means "last changed"
+                -- and an unchanged resync costs no dead tuple. The row is still
+                -- locked by ON CONFLICT, which the item write below relies on.
+                WHERE (meetings.title, meetings.date, meetings.agenda_url, meetings.packet_url,
+                       meetings.status)
+                      IS DISTINCT FROM
+                      (EXCLUDED.title, EXCLUDED.date, EXCLUDED.agenda_url, EXCLUDED.packet_url,
+                       EXCLUDED.status)
+                   OR (EXCLUDED.agenda_sources IS NOT NULL AND EXCLUDED.agenda_sources IS DISTINCT FROM meetings.agenda_sources)
+                   OR (EXCLUDED.minutes_url IS NOT NULL AND EXCLUDED.minutes_url IS DISTINCT FROM meetings.minutes_url)
+                   OR (EXCLUDED.summary IS NOT NULL AND EXCLUDED.summary IS DISTINCT FROM meetings.summary)
+                   OR (EXCLUDED.participation IS NOT NULL AND EXCLUDED.participation IS DISTINCT FROM meetings.participation)
+                   OR (EXCLUDED.processing_status IS NOT NULL AND EXCLUDED.processing_status IS DISTINCT FROM meetings.processing_status)
+                   OR (EXCLUDED.processing_method IS NOT NULL AND EXCLUDED.processing_method IS DISTINCT FROM meetings.processing_method)
+                   OR (EXCLUDED.processing_time IS NOT NULL AND EXCLUDED.processing_time IS DISTINCT FROM meetings.processing_time)
+                   OR (EXCLUDED.committee_id IS NOT NULL AND EXCLUDED.committee_id IS DISTINCT FROM meetings.committee_id)
                 """,
                 meeting.id,
                 meeting.banana,
@@ -148,6 +165,28 @@ class MeetingRepository(BaseRepository):
                 "SELECT 1 FROM meetings WHERE banana = $1 LIMIT 1",
                 banana,
             )
+        )
+
+    async def listing_fingerprints(self, banana: str) -> frozenset:
+        """Listing fingerprints of this jurisdiction's meetings stored by a
+        clean sync (migration 069); the adapter skips enrichment for these."""
+        rows = await self._fetch(
+            "SELECT listing_fingerprint FROM meetings WHERE banana = $1 AND listing_fingerprint IS NOT NULL",
+            banana,
+        )
+        return frozenset(row["listing_fingerprint"] for row in rows)
+
+    async def set_listing_fingerprints(self, settled: List[Tuple[str, str]]) -> None:
+        if not settled:
+            return
+        await self._execute(
+            """
+            UPDATE meetings m SET listing_fingerprint = v.fingerprint
+            FROM unnest($1::text[], $2::text[]) AS v(id, fingerprint)
+            WHERE m.id = v.id AND m.listing_fingerprint IS DISTINCT FROM v.fingerprint
+            """,
+            [meeting_id for meeting_id, _ in settled],
+            [fingerprint for _, fingerprint in settled],
         )
 
     async def get_meeting_by_packet_url(self, packet_url: str) -> Optional[Meeting]:

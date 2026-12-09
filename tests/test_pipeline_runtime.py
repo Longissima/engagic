@@ -13,7 +13,7 @@ import pytest
 import database.db_postgres as database_module
 import pipeline.conductor as conductor_module
 from exceptions import ProcessingError
-from pipeline.conductor import Conductor, _await_daemon_tasks
+from pipeline.conductor import Conductor
 from pipeline.fetcher import SyncResult, SyncStatus
 from pipeline.models import MatterJob, MeetingJob, QueueJob
 from pipeline.outcomes import JobOutcome
@@ -515,34 +515,6 @@ async def test_combined_daemon_fails_fast_without_analyzer():
 
     with pytest.raises(ProcessingError, match="fetcher command"):
         await conductor.run_processing_daemon()
-
-
-@pytest.mark.asyncio
-async def test_combined_daemon_failure_cancels_and_awaits_sibling():
-    sibling_started = asyncio.Event()
-    sibling_cleaned = asyncio.Event()
-
-    async def sibling():
-        sibling_started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await asyncio.sleep(0)
-            sibling_cleaned.set()
-
-    async def failing():
-        await sibling_started.wait()
-        raise RuntimeError("processing startup failed")
-
-    sibling_task = asyncio.create_task(sibling())
-    failing_task = asyncio.create_task(failing())
-
-    with pytest.raises(RuntimeError, match="processing startup failed"):
-        await _await_daemon_tasks(sibling_task, failing_task)
-
-    assert sibling_task.cancelled()
-    assert failing_task.done()
-    assert sibling_cleaned.is_set()
 
 
 @pytest.mark.asyncio

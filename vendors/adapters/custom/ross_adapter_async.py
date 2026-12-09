@@ -65,7 +65,7 @@ class AsyncRossAdapter(AsyncBaseAdapter):
     # ------------------------------------------------------------------
 
     async def _fetch_meetings_impl(
-        self, days_back: int = 28, days_forward: int = 28
+        self, days_back: int, days_forward: int
     ) -> List[Dict[str, Any]]:
         """Scrape meetings table, then enrich from detail pages."""
         today = datetime.now()

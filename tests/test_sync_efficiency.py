@@ -43,7 +43,6 @@ class _JurisdictionRepository:
         self.stats_calls = []
         self.mark_calls = []
         self.mark_result = True
-        self.all_calls = 0
 
     async def get_cities_by_bananas(self, bananas):
         self.resolve_calls.append(list(bananas))
@@ -60,10 +59,6 @@ class _JurisdictionRepository:
             for banana in bananas
             if banana in self.cities
         }
-
-    async def get_all_cities(self, status="active"):
-        self.all_calls += 1
-        return list(self.cities.values())
 
     async def mark_city_synced(self, banana):
         self.mark_calls.append(banana)
@@ -109,44 +104,6 @@ def test_target_resolution_batches_and_accounts_for_missing_and_unsupported():
     assert by_banana["missingCA"].error_message == "City not found in database"
     assert by_banana["unsupportedCA"].status is SyncStatus.SKIPPED
     assert by_banana["unsupportedCA"].error_message == "No adapter for vendor mystery"
-
-
-def test_full_sync_batches_schedule_and_reuses_resolved_cities():
-    due = _city("dueCA")
-    not_due = _city("notdueCA")
-    db = _Database([due, not_due])
-    now = datetime.now()
-
-    async def stats(bananas, *, days=30):
-        db.jurisdictions.stats_calls.append((list(bananas), days))
-        return {
-            "dueCA": JurisdictionSyncStats(
-                recent_meetings=9,
-                last_synced_at=now - timedelta(hours=13),
-            ),
-            "notdueCA": JurisdictionSyncStats(
-                recent_meetings=9,
-                last_synced_at=now - timedelta(hours=2),
-            ),
-        }
-
-    db.jurisdictions.get_city_sync_stats = stats
-    attempted = []
-    fetcher = Fetcher(cast(Any, db))
-
-    async def sync_city(city: Jurisdiction, max_retries: int = 3):
-        del max_retries
-        attempted.append(city.banana)
-        return SyncResult(city_banana=city.banana, status=SyncStatus.COMPLETED)
-
-    fetcher._sync_city_with_retry = sync_city
-    results = asyncio.run(fetcher.sync_all())
-
-    assert db.jurisdictions.all_calls == 1
-    assert db.jurisdictions.resolve_calls == []
-    assert db.jurisdictions.stats_calls == [(["dueCA", "notdueCA"], 30)]
-    assert attempted == ["dueCA"]
-    assert [result.city_banana for result in results] == ["dueCA"]
 
 
 def test_priority_order_uses_one_stats_snapshot_and_is_stable():

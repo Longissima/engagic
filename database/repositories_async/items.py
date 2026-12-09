@@ -7,6 +7,7 @@ from asyncpg import Connection
 
 from database.repositories_async.base import BaseRepository
 from database.repositories_async.document_blobs import refresh_item_documents
+from pipeline.filters import ITEM_FILTER_VERSION, get_filter_decision
 from database.repositories_async.helpers import (
     build_agenda_item,
     fetch_topics_for_ids,
@@ -24,6 +25,77 @@ def _strip_null_bytes(value):
     if isinstance(value, str):
         return value.replace("\x00", "")
     return value
+
+
+# Verdicts the sync-time refresh owns: the title rules, which need only the
+# title. no_content stays with the processor: it is a summarizer judgment
+# ("nothing to summarize"), and motioncount reads document-less items from the
+# agenda listing on purpose, so marking them at sync would hide most new items
+# from it. bare_agenda needs chunk metadata. Neither is ever cleared here.
+SYNC_FILTER_REASONS = frozenset({"procedural", "ceremonial", "administrative"})
+
+_FILTER_ROWS_SQL = """
+    SELECT id, title, filter_reason, filter_rule_id, filter_version
+    FROM items WHERE id = ANY($1::text[])
+"""
+_FILTER_WRITE_SQL = """
+    WITH v AS (
+        SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+            AS v(id, reason, rule_id, version)
+    ), prior AS MATERIALIZED (
+        SELECT i.id, i.filter_reason
+        FROM items i JOIN v ON v.id = i.id
+        WHERE (i.filter_reason, i.filter_rule_id, i.filter_version)
+              IS DISTINCT FROM (v.reason, v.rule_id, v.version)
+        ORDER BY i.id
+        FOR UPDATE OF i
+    ), updated AS (
+        UPDATE items i
+        SET filter_reason = v.reason, filter_rule_id = v.rule_id,
+            filter_version = v.version, filter_evaluated_at = CURRENT_TIMESTAMP
+        FROM v
+        WHERE i.id = v.id AND i.id IN (SELECT id FROM prior)
+        RETURNING i.id
+    )
+    INSERT INTO item_filter_audits (item_id, old_reason, new_reason, rule_id, filter_version, source)
+    SELECT p.id, p.filter_reason, v.reason, v.rule_id, v.version, $5
+    FROM prior p JOIN v ON v.id = p.id JOIN updated u ON u.id = p.id
+"""
+
+
+async def refresh_filter_verdicts(conn: Connection, item_ids: List[str], *, source: str) -> int:
+    """Apply the title filter to these items' stored rows.
+
+    Readers (motioncount's extraction, the enqueue decider) skip items with a
+    filter_reason. It used to be written only by the summary processor, so
+    when summaries became a deliberate step (processor last ran 2026-10-20)
+    every new item went unmarked. The rule costs nothing, so sync applies it
+    as items land; the processor still re-judges when it runs. Writes only
+    verdicts that change. Returns the number written.
+    """
+    if not item_ids:
+        return 0
+    writes = []
+    for row in await conn.fetch(_FILTER_ROWS_SQL, item_ids):
+        decision = get_filter_decision(row["title"] or "")
+        stored = row["filter_reason"]
+        if decision is None:
+            if stored in SYNC_FILTER_REASONS:
+                writes.append((row["id"], None, None, ITEM_FILTER_VERSION))
+        elif stored not in SYNC_FILTER_REASONS and stored is not None:
+            # A title match outranks no_content/bare_agenda in the processor
+            # too (it checks titles first), so overwrite those; anything
+            # else is a verdict this refresh does not own.
+            if stored in ("no_content", "bare_agenda"):
+                writes.append((row["id"], decision.reason, decision.rule_id, decision.version))
+        elif (stored, row["filter_rule_id"], row["filter_version"]) != (
+            decision.reason, decision.rule_id, decision.version
+        ):
+            writes.append((row["id"], decision.reason, decision.rule_id, decision.version))
+    if writes:
+        ids, reasons, rules, versions = (list(c) for c in zip(*writes))
+        await conn.execute(_FILTER_WRITE_SQL, ids, reasons, rules, versions, source)
+    return len(writes)
 
 
 class ItemRepository(BaseRepository):
@@ -221,6 +293,24 @@ class ItemRepository(BaseRepository):
                     summary = items.summary,
                     topics = items.topics,
                     filter_reason = COALESCE(EXCLUDED.filter_reason, items.filter_reason)
+                -- Sync re-reads every meeting in its window each pass, so nearly
+                -- every row arrives unchanged. Writing it anyway rewrote the item
+                -- table about once a day in dead tuples and WAL. This predicate
+                -- mirrors the SET above: write only when some column would
+                -- actually change. Skipped rows are still locked by ON CONFLICT.
+                WHERE (EXCLUDED.matter_id IS NOT NULL AND EXCLUDED.matter_id IS DISTINCT FROM items.matter_id)
+                   OR (EXCLUDED.matter_file IS NOT NULL AND EXCLUDED.matter_file IS DISTINCT FROM items.matter_file)
+                   OR (EXCLUDED.matter_type IS NOT NULL AND EXCLUDED.matter_type IS DISTINCT FROM items.matter_type)
+                   OR (EXCLUDED.filter_reason IS NOT NULL AND EXCLUDED.filter_reason IS DISTINCT FROM items.filter_reason)
+                   OR (items.summary IS NULL AND (
+                        (items.title, items.sequence, items.attachments, items.attachment_hash,
+                         items.agenda_number, items.sponsors)
+                        IS DISTINCT FROM
+                        (EXCLUDED.title, EXCLUDED.sequence, EXCLUDED.attachments, EXCLUDED.attachment_hash,
+                         EXCLUDED.agenda_number, EXCLUDED.sponsors)
+                        OR (EXCLUDED.body_text IS NOT NULL
+                            AND (items.body_text, items.body_source)
+                                IS DISTINCT FROM (EXCLUDED.body_text, EXCLUDED.body_source))))
                 """,
                 item_records,
             )
@@ -238,6 +328,7 @@ class ItemRepository(BaseRepository):
             # The items' documents, resolved against what the corpus already
             # holds; documents archived later join at the post-archival refresh.
             await refresh_item_documents(c, [item.id for item in items])
+            await refresh_filter_verdicts(c, [item.id for item in items], source="sync")
 
         logger.debug("stored agenda items", count=len(items), meeting_id=meeting_id)
         return len(items)
