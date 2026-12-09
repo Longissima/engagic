@@ -27,7 +27,6 @@ Architecture:
 Per-site config in data/visioninternet_sites.json for base URL and calendar paths.
 """
 
-import asyncio
 import os
 import re
 import time
@@ -39,7 +38,7 @@ from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
 from vendors.adapters.base_adapter_async import AsyncBaseAdapter, logger
-from vendors.network_routes import tunnel_listening, tunnel_proxy_url
+from vendors.network_routes import mark_tunnel_down, tunnel_listening, tunnel_proxy_url
 from pipeline.protocols import MetricsCollector
 from config import config
 from exceptions import TunnelDownError, VendorHTTPError
@@ -180,13 +179,14 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
             err_str = str(e).lower()
             if "connection refused" in err_str or "socks" in err_str or "proxy" in err_str:
                 self._tunnel_down = True
+                mark_tunnel_down()
                 logger.warning(
                     "residential proxy tunnel unreachable, skipping vendor this cycle",
                     vendor=self.vendor, slug=self.slug, proxy=self._proxy,
                 )
-                raise VendorHTTPError(
+                raise TunnelDownError(
                     "Residential proxy tunnel is down",
-                    vendor=self.vendor, url=url, city_slug=self.slug,
+                    vendor=self.vendor, city_slug=self.slug,
                 ) from e
 
             self.metrics.vendor_requests.labels(vendor=self.vendor, status="error").inc()
@@ -213,6 +213,8 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
 
         all_meetings: List[Dict[str, Any]] = []
         for idx, result in enumerate(results):
+            if isinstance(result, TunnelDownError):
+                raise result
             if isinstance(result, Exception):
                 logger.warning(
                     "calendar scrape failed",
@@ -233,6 +235,8 @@ class AsyncVisionInternetAdapter(AsyncBaseAdapter):
             max_concurrent=5,
         )
         for idx, result in enumerate(enrich_results):
+            if isinstance(result, TunnelDownError):
+                raise result
             if isinstance(result, Exception):
                 logger.warning(
                     "meeting enrichment failed",

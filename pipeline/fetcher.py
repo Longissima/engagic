@@ -23,6 +23,7 @@ from vendors.rate_limiter_async import get_rate_limiter
 from config import config, get_logger
 from pipeline.protocols import MetricsCollector, NullMetrics
 from pipeline.orchestrators import MeetingSyncOrchestrator
+from pipeline.orchestrators.meeting_sync import meeting_has_incomplete_sources
 
 logger = get_logger(__name__).bind(component="fetcher")
 
@@ -73,7 +74,7 @@ async def _defer_if_tunnel_down(result: "SyncResult", adapter) -> "SyncResult":
     not the error text, since adapters wrap connection failures in their own errors
     (CivicPlus reports 'agenda discovery failed transiently'). Until 2026-12-09 each
     outage pushed every tunneled jurisdiction toward the 6h retry ceiling."""
-    if result.status is SyncStatus.FAILED and adapter.used_tunnel and not await tunnel_listening():
+    if result.status is SyncStatus.FAILED and adapter.used_tunnel and not await tunnel_listening(force=True):
         result.status = SyncStatus.DEFERRED
         logger.warning("sync deferred: residential tunnel down", city=result.city_banana)
     return result
@@ -438,7 +439,7 @@ class Fetcher:
             unchanged_meetings = 0
             interrupted = False
             stored_meeting_ids: List[str] = []
-            settled_listings: List[Tuple[str, str]] = []
+            settled_candidates: List[Tuple[str, str, Dict]] = []
 
             logger.info("storing meetings", city=city.banana, vendor=vendor, meeting_count=len(all_meetings))
             for i, meeting_dict in enumerate(all_meetings):
@@ -473,25 +474,39 @@ class Fetcher:
                 processed_count += 1
                 stored_meeting_ids.append(stored_meeting.id)
                 if meeting_dict.get("listing_fingerprint"):
-                    settled_listings.append((stored_meeting.id, meeting_dict["listing_fingerprint"]))
+                    settled_candidates.append((stored_meeting.id, meeting_dict["listing_fingerprint"], meeting_dict))
                 items_stored_count += storage_stats.get('items_stored', 0)
                 matters_tracked_count += storage_stats.get('matters_tracked', 0)
                 matters_duplicate_count += storage_stats.get('matters_duplicate', 0)
 
-            await self.db.meetings.set_listing_fingerprints(settled_listings)
-
             if not interrupted:
                 # Stage 1: the original of everything these meetings name,
                 # through this adapter's rate-limited transport. A passenger:
-                # archival trouble never changes the sync's outcome.
+                # archival trouble never changes the sync's outcome, but
+                # meetings whose originals hit budget or failed transiently
+                # stay unfingerprinted so the next sync drains/retries them.
+                incomplete_archive_ids: Set[str] = set()
+                archival_ok = False
                 try:
                     await self.meeting_sync.archive_sources(
-                        [m for m in all_meetings if not m.get("listing_unchanged")], city, adapter)
+                        [m for m in all_meetings if not m.get("listing_unchanged")],
+                        city,
+                        adapter,
+                        incomplete_identities=incomplete_archive_ids,
+                    )
                     # What was just archived now resolves for these meetings' items.
                     await self.db.document_blobs.refresh_meeting_documents(stored_meeting_ids)
+                    archival_ok = True
                 except Exception as e:
                     logger.warning("sync archival failed", city=city.banana, vendor=vendor,
                                    error=str(e), error_type=type(e).__name__)
+                if archival_ok:
+                    settled_listings = [
+                        (meeting_id, fingerprint)
+                        for meeting_id, fingerprint, meeting_dict in settled_candidates
+                        if not meeting_has_incomplete_sources(meeting_dict, incomplete_archive_ids)
+                    ]
+                    await self.db.meetings.set_listing_fingerprints(settled_listings)
 
             if interrupted:
                 result.meetings_processed = processed_count

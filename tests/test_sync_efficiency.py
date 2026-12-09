@@ -81,8 +81,8 @@ def test_target_resolution_batches_and_accounts_for_missing_and_unsupported():
     fetcher = Fetcher(cast(Any, db))
     attempted = []
 
-    async def sync_city(city: Jurisdiction, max_retries: int = 3):
-        del max_retries
+    async def sync_city(city: Jurisdiction, max_retries: int = 3, *, date_range=None):
+        del max_retries, date_range
         attempted.append(city.banana)
         return SyncResult(city_banana=city.banana, status=SyncStatus.COMPLETED)
 
@@ -140,8 +140,8 @@ def test_unexpected_city_exception_becomes_failed_result():
     broken = _city("brokenCA")
     fetcher = Fetcher(cast(Any, _Database([good, broken])))
 
-    async def sync_city(city: Jurisdiction, max_retries: int = 3):
-        del max_retries
+    async def sync_city(city: Jurisdiction, max_retries: int = 3, *, date_range=None):
+        del max_retries, date_range
         if city.banana == "brokenCA":
             raise RuntimeError("storage exploded")
         return SyncResult(city_banana=city.banana, status=SyncStatus.COMPLETED)
@@ -165,8 +165,8 @@ def test_sync_lifecycle_checkpoint_is_written_only_for_completed_status():
         db = _Database([city])
         fetcher = Fetcher(cast(Any, db))
 
-        async def sync_city(city: Jurisdiction, *, max_retries: int = 3):
-            del max_retries
+        async def sync_city(city: Jurisdiction, *, max_retries: int = 3, date_range=None):
+            del max_retries, date_range
             return SyncResult(city_banana=city.banana, status=status)
 
         fetcher._sync_city = sync_city
@@ -192,9 +192,9 @@ def test_sync_checkpoint_failure_fails_closed_without_refetching():
     fetcher = Fetcher(cast(Any, db))
     sync_calls = 0
 
-    async def sync_city(city: Jurisdiction, *, max_retries: int = 3):
+    async def sync_city(city: Jurisdiction, *, max_retries: int = 3, date_range=None):
         nonlocal sync_calls
-        del max_retries
+        del max_retries, date_range
         sync_calls += 1
         return SyncResult(city_banana=city.banana, status=SyncStatus.COMPLETED)
 
@@ -214,8 +214,8 @@ def test_extra_vendor_retry_does_not_replay_successful_primary(monkeypatch):
     fetcher = Fetcher(cast(Any, _Database([city])))
     calls = []
 
-    async def sync_vendor(city, vendor, slug):
-        del city
+    async def sync_vendor(city, vendor, slug, *, date_range=None):
+        del city, date_range
         calls.append((vendor, slug))
         if vendor == "legistar" and calls.count((vendor, slug)) == 1:
             return SyncResult(
@@ -250,9 +250,9 @@ def test_transaction_conflict_retries_vendor_pass(monkeypatch, conflict_type):
     calls = 0
     sleeps = []
 
-    async def sync_vendor(city, vendor, slug):
+    async def sync_vendor(city, vendor, slug, *, date_range=None):
         nonlocal calls
-        del city, vendor, slug
+        del city, vendor, slug, date_range
         calls += 1
         if calls == 1:
             raise conflict_type("transient transaction conflict")
@@ -285,8 +285,8 @@ def test_shutdown_between_vendor_streams_does_not_checkpoint_city():
     fetcher = Fetcher(cast(Any, db))
     calls = []
 
-    async def sync_vendor(city, vendor, slug, *, max_retries=3):
-        del city, max_retries
+    async def sync_vendor(city, vendor, slug, *, max_retries=3, date_range=None):
+        del city, max_retries, date_range
         calls.append((vendor, slug))
         fetcher.is_running = False
         return SyncResult(

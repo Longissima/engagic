@@ -355,11 +355,13 @@ class Conductor:
             cancelled = sum(
                 result.status is SyncStatus.CANCELLED for result in results
             )
-            skipped = len(results) - succeeded - failed - cancelled
+            deferred = sum(result.status is SyncStatus.DEFERRED for result in results)
+            skipped = len(results) - succeeded - failed - cancelled - deferred
             metrics = {
                 "jurisdictions": len(results),
                 "succeeded": succeeded,
                 "failed": failed,
+                "deferred": deferred,
                 "skipped": skipped,
                 "cancelled": cancelled,
                 "meetings_found": sum(result.meetings_found for result in results),

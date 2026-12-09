@@ -58,20 +58,42 @@ def tunnel_proxy_url() -> str:
     return url
 
 
-async def tunnel_listening() -> bool:
+def mark_tunnel_down() -> None:
+    """Invalidate a cached positive tunnel check after a live connection failure."""
+    global _tunnel_state
+    now = time.monotonic()
+    if _tunnel_state[0]:
+        proxy = urlparse(config.RESIDENTIAL_PROXY)
+        logger.warning("residential tunnel down", proxy=f"{proxy.hostname}:{proxy.port}")
+    _tunnel_state = (False, now + _TUNNEL_CHECK_SECONDS)
+
+
+async def tunnel_listening(*, force: bool = False) -> bool:
     """Whether the residential tunnel accepts a connection right now.
 
     It is a reverse SSH forward from a laptop (launchd com.engagic.residential-tunnel):
     when the laptop sleeps or loses its network nothing listens on the port, and every
-    tunneled request fails with connection refused (05:54-06:10 on 2026-12-09)."""
+    tunneled request fails with connection refused (05:54-06:10 on 2026-12-09).
+
+    Pass force=True after a failed tunneled request so a mid-window drop is not
+    masked by the positive cache.
+    """
     global _tunnel_state
+    if not config.RESIDENTIAL_PROXY:
+        return False
     now = time.monotonic()
-    if _tunnel_state[1] > now:
+    if not force and _tunnel_state[1] > now:
         return _tunnel_state[0]
     proxy = urlparse(config.RESIDENTIAL_PROXY)
+    if not proxy.hostname or not proxy.port:
+        return False
     try:
         _, writer = await asyncio.wait_for(asyncio.open_connection(proxy.hostname, proxy.port), timeout=3)
         writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
         up = True
     except (OSError, asyncio.TimeoutError):
         up = False

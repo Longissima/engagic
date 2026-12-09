@@ -853,6 +853,7 @@ CREATE INDEX IF NOT EXISTS idx_items_matter_id ON items(matter_id) WHERE matter_
 CREATE INDEX IF NOT EXISTS idx_items_meeting_id ON items(meeting_id);
 CREATE INDEX IF NOT EXISTS idx_items_matter_meeting ON items(matter_id, meeting_id) WHERE matter_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_meeting_summarized ON items(meeting_id) WHERE summary IS NOT NULL;  -- For stats query: meetings with summarized items
+CREATE INDEX IF NOT EXISTS idx_items_summarized_meeting_matter ON items(meeting_id) INCLUDE (matter_id) WHERE summary IS NOT NULL AND summary <> '';  -- Covering index for per-jurisdiction coverage counts (migration 070)
 CREATE INDEX IF NOT EXISTS idx_items_filter_reason ON items(filter_reason) WHERE filter_reason IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_summary_updated_id ON items(summary_updated_at, id);  -- Stable cursor for Motioncount incremental summary discovery
 
@@ -866,6 +867,7 @@ CREATE INDEX IF NOT EXISTS idx_city_matters_matter_file ON city_matters(matter_f
 CREATE INDEX IF NOT EXISTS idx_city_matters_status ON city_matters(status);
 CREATE INDEX IF NOT EXISTS idx_city_matters_banana_file ON city_matters(banana, matter_file) WHERE matter_file IS NOT NULL;  -- Composite for matter lookup
 CREATE INDEX IF NOT EXISTS idx_city_matters_final_vote ON city_matters(final_vote_date) WHERE final_vote_date IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_city_matters_summarized ON city_matters(id) INCLUDE (banana) WHERE canonical_summary IS NOT NULL AND canonical_summary <> '';  -- Covering index for per-jurisdiction coverage counts (migration 070)
 
 -- Matter topics (new normalized table)
 CREATE INDEX IF NOT EXISTS idx_matter_topics_topic ON matter_topics(topic);
@@ -1445,7 +1447,8 @@ DO $$ BEGIN
             FOREIGN KEY (referrer_parse_run_id) REFERENCES minutes_parse_runs(id);
     END IF;
 END $$;
-ALTER TABLE items SET (autovacuum_analyze_scale_factor = 0.02);
+ALTER TABLE items SET (autovacuum_analyze_scale_factor = 0.02, autovacuum_vacuum_scale_factor = 0.02);
+ALTER TABLE city_matters SET (autovacuum_vacuum_scale_factor = 0.02);
 
 -- Census of Governments units and website scans (migrations 060, 061).
 CREATE TABLE IF NOT EXISTS census_government_units (

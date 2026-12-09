@@ -37,7 +37,12 @@ from vendors.adapters.html_attrs import string_list_attr
 from exceptions import TunnelDownError, VendorBotWallError, VendorHTTPError
 from pipeline.protocols import MetricsCollector
 from vendors.adapters.base_adapter_async import BOT_CHALLENGE_RE, AsyncBaseAdapter
-from vendors.network_routes import IMPERSONATED_TUNNEL_HOSTS, tunnel_listening, tunnel_proxy_url
+from vendors.network_routes import (
+    IMPERSONATED_TUNNEL_HOSTS,
+    mark_tunnel_down,
+    tunnel_listening,
+    tunnel_proxy_url,
+)
 from vendors.rate_limiter_async import get_rate_limiter
 from vendors.adapters.parsers.municode_parser import parse_html_agenda
 
@@ -389,7 +394,12 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             err_str = str(e).lower()
             if "connection refused" in err_str or "socks" in err_str or "proxy" in err_str:
                 self._tunnel_down = True
+                mark_tunnel_down()
                 logger.warning("residential proxy tunnel down", vendor="municode", slug=self.slug, error=str(e))
+                raise TunnelDownError(
+                    f"Residential proxy tunnel is down: {e}",
+                    vendor=self.vendor, city_slug=self.slug,
+                ) from e
             raise VendorHTTPError(
                 f"Drupal fetch failed: {e}",
                 vendor=self.vendor, url=url, city_slug=self.slug,
@@ -413,6 +423,8 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
             try:
                 response = await self._get(url)
                 html = await response.text()
+            except TunnelDownError:
+                raise
             except Exception as e:
                 logger.warning("drupal page fetch failed", vendor="municode", slug=self.slug, page=page, error=str(e))
                 break
@@ -490,9 +502,9 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     items_data = None
                     try:
                         items_data = await self._fetch_html_agenda_items(html_url)
-                    except VendorBotWallError:
-                        # A challenged host challenges every item: stop the city
-                        # rather than walk the rest of its meetings into the wall.
+                    except (VendorBotWallError, TunnelDownError):
+                        # A challenged host or dead tunnel affects every meeting:
+                        # stop the city rather than degrade or walk into the wall.
                         raise
                     except Exception as e:
                         self._enrichment_gaps.add(str(meeting["vendor_id"]))
@@ -866,6 +878,8 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     try:
                         response = await self._get(url)
                         page_html = await response.text()
+                    except TunnelDownError:
+                        raise
                     except Exception as e:
                         logger.debug(
                             "publish page param failed",
@@ -964,9 +978,9 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
                     items_data = None
                     try:
                         items_data = await self._fetch_html_agenda_items(html_url)
-                    except VendorBotWallError:
-                        # A challenged host challenges every item: stop the city
-                        # rather than walk the rest of its meetings into the wall.
+                    except (VendorBotWallError, TunnelDownError):
+                        # A challenged host or dead tunnel affects every meeting:
+                        # stop the city rather than degrade or walk into the wall.
                         raise
                     except Exception as e:
                         self._enrichment_gaps.add(str(meeting["vendor_id"]))
@@ -1165,7 +1179,11 @@ class AsyncMunicodeAdapter(AsyncBaseAdapter):
 
         try:
             return await self._get_json(url)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            self._enrichment_gaps.add(str(meeting_id))
+            logger.debug("failed to fetch meeting details", vendor="municode", slug=self.slug, meeting_id=meeting_id, error=str(e))
+            return None
+        except ValueError as e:
             logger.debug("failed to fetch meeting details", vendor="municode", slug=self.slug, meeting_id=meeting_id, error=str(e))
             return None
 

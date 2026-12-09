@@ -932,12 +932,10 @@ class PipelineLifecycleRepository(BaseRepository):
         """Append how this sync read the meeting, unless it read it exactly as
         the last sync did. Every resync used to append an identical row: 2.0M
         rows for 1.0M meetings, 1.0M of them repeats (pruned 2026-12-02). A
-        change of path or counts still appends, so the journal keeps every
-        transition, and retired-item archives are written elsewhere."""
+        change of path, counts, or provenance still appends, so the journal
+        keeps every transition; retired-item archives are skipped when finding
+        the latest ingest row."""
         async with self._ensure_conn(conn) as connection:
-            # The journal records how a meeting's ingest changed, not that a
-            # sync pass saw it: every pass re-reads the whole window, and an
-            # unconditional insert added a row per meeting per pass.
             await connection.execute(
                 """
                 INSERT INTO meeting_ingest_audits (
@@ -947,26 +945,17 @@ class PipelineLifecycleRepository(BaseRepository):
                 SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb
                 WHERE NOT EXISTS (
                     SELECT 1 FROM (
-<<<<<<< HEAD
-                        SELECT audit FROM meeting_ingest_audits
-                        WHERE meeting_id = $1 AND source_path <> 'superseded_items'
-                        ORDER BY observed_at DESC, id DESC
-                        LIMIT 1
-                    ) latest
-                    WHERE latest.audit = $8::jsonb
-=======
                         SELECT banana, vendor, slug, source_path, item_count,
                                attachment_count, audit
                         FROM meeting_ingest_audits
-                        WHERE meeting_id = $1
-                        ORDER BY observed_at DESC
+                        WHERE meeting_id = $1 AND source_path <> 'superseded_items'
+                        ORDER BY observed_at DESC, id DESC
                         LIMIT 1
                     ) latest
                     WHERE (latest.banana, latest.vendor, latest.slug, latest.source_path,
                            latest.item_count, latest.attachment_count, latest.audit)
                           IS NOT DISTINCT FROM
                           ($2::text, $3::text, $4::text, $5::text, $6::int, $7::int, $8::jsonb)
->>>>>>> refs/remotes/origin/main
                 )
                 """,
                 meeting_id,

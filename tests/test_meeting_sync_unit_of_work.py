@@ -195,6 +195,9 @@ async def test_repeated_undated_sync_uses_one_stable_meeting_identity(monkeypatc
         async def get_meeting(self, meeting_id, **_kwargs):
             return self.rows.get(meeting_id)
 
+        async def find_meeting_id_by_natural_key(self, *_args, **_kwargs):
+            return None
+
         async def store_meeting(self, meeting, **_kwargs):
             self.rows[meeting.id] = meeting
             self.stored_ids.append(meeting.id)
@@ -519,9 +522,11 @@ class _SingleConnectionPool:
 
 
 @pytest.mark.asyncio
-async def test_outbox_event_rolls_back_with_domain_unit_of_work():
+async def test_outbox_event_rolls_back_with_domain_unit_of_work(monkeypatch):
+    monkeypatch.setattr(config, "SUMMARIES", True)
     connection = _AtomicConnection()
     repository = PipelineLifecycleRepository(cast(Any, _NoAcquirePool()))
+    saw_outbox = False
 
     with pytest.raises(RuntimeError, match="force rollback"):
         async with connection.transaction():
@@ -537,8 +542,10 @@ async def test_outbox_event_rolls_back_with_domain_unit_of_work():
                 work_version="mv1:abc",
                 conn=cast(Connection, connection),
             )
+            saw_outbox = any(record[0] == "outbox" for record in connection.records)
             raise RuntimeError("force rollback")
 
+    assert saw_outbox
     assert connection.records == []
 
 
@@ -1359,8 +1366,8 @@ async def test_zero_appearance_tracking_invalidates_the_stale_projection():
     update_query, update_args = connection.calls[0]
     topic_query, topic_args = connection.calls[1]
     assert "WHEN $3::int = 0 THEN '{}'::jsonb" in update_query
-    assert "canonical_summary = CASE WHEN $3::int = 0 THEN NULL" in update_query
-    assert "canonical_topics = CASE WHEN $3::int = 0 THEN NULL" in update_query
+    assert "CASE WHEN $3::int = 0 THEN NULL ELSE canonical_summary END" in update_query
+    assert "CASE WHEN $3::int = 0 THEN NULL ELSE canonical_topics END" in update_query
     assert "WHEN $3::int = 0 THEN '[]'::jsonb ELSE $8::jsonb" in update_query
     assert "WHEN $3::int = 0 THEN title ELSE $9::text" in update_query
     assert update_args[2:5] == (0, None, None)

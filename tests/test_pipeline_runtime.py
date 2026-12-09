@@ -538,6 +538,14 @@ async def test_conductor_processes_all_cities_with_one_runtime_call():
     conductor = Conductor.__new__(Conductor)
     conductor.processor = RuntimeProcessor()
 
+    async def refresh_planner_statistics(_tables=None):
+        return None
+
+    conductor.db = SimpleNamespace(
+        ANALYZE_AFTER_PROCESS=(),
+        refresh_planner_statistics=refresh_planner_statistics,
+    )
+
     @contextmanager
     def enabled():
         yield
@@ -639,7 +647,8 @@ async def test_sync_cycle_records_the_same_durable_lifecycle_for_cli_or_daemon()
     lifecycle.finish_stage = finish_stage
 
     class Fetcher:
-        async def sync_cities(self, bananas):
+        async def sync_cities(self, bananas, *, ranges=None):
+            del ranges
             assert bananas == ["alphaCA"]
             return [
                 SyncResult(
@@ -650,8 +659,15 @@ async def test_sync_cycle_records_the_same_durable_lifecycle_for_cli_or_daemon()
                 )
             ]
 
+    async def refresh_planner_statistics(_tables=None):
+        return None
+
     conductor = Conductor.__new__(Conductor)
-    conductor.db = SimpleNamespace(pipeline_lifecycle=lifecycle)
+    conductor._analyzed_at = 0.0
+    conductor.db = SimpleNamespace(
+        pipeline_lifecycle=lifecycle,
+        refresh_planner_statistics=refresh_planner_statistics,
+    )
     conductor.fetcher = Fetcher()
 
     class Processor:
@@ -686,7 +702,8 @@ async def test_sync_cycle_marks_parent_run_failed_for_failed_jurisdiction():
     lifecycle.finish_stage = finish_stage
 
     class Fetcher:
-        async def sync_cities(self, bananas):
+        async def sync_cities(self, bananas, *, ranges=None):
+            del ranges
             return [
                 SyncResult(
                     city_banana=bananas[0],
@@ -727,7 +744,8 @@ async def test_sync_cycle_marks_parent_run_cancelled_for_interrupted_stream():
     lifecycle.finish_stage = finish_stage
 
     class Fetcher:
-        async def sync_cities(self, bananas):
+        async def sync_cities(self, bananas, *, ranges=None):
+            del ranges
             return [
                 SyncResult(
                     city_banana=bananas[0],

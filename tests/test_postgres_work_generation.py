@@ -1021,7 +1021,10 @@ async def test_dispatcher_and_reconciler_share_advisory_before_row_order() -> No
 
 
 @pytest.mark.asyncio
-async def test_version_slot_rearms_for_a_b_a_recurrence() -> None:
+async def test_version_slot_rearms_for_a_b_a_recurrence(monkeypatch) -> None:
+    from config import config
+
+    monkeypatch.setattr(config, "SUMMARIES", True)
     async with _isolated_schema() as (dsn, schema):
         conn = await _connect(dsn, schema)
         lifecycle = PipelineLifecycleRepository(cast(Any, None))

@@ -123,6 +123,21 @@ def _meeting_sources(meeting_dict: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return sources
 
 
+def meeting_has_incomplete_sources(
+    meeting_dict: Mapping[str, Any],
+    incomplete_identities: set[str],
+) -> bool:
+    """True when any HTTP(S) source named by this meeting was not archived."""
+    if not incomplete_identities:
+        return False
+    for source in _meeting_sources(meeting_dict):
+        url = source.get("url")
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            if attachment_identity(url) in incomplete_identities:
+                return True
+    return False
+
+
 def _body_source(value: Any) -> Optional[List[Dict[str, Any]]]:
     """Normalize an adapter's body_source to [{url, pages?, content_sha256?}].
 
@@ -408,7 +423,14 @@ class MeetingSyncOrchestrator:
             "reused": sum(d.get("reused", False) for d in receipts.values()),
         }
 
-    async def archive_sources(self, meetings, city, adapter) -> Dict[str, int]:
+    async def archive_sources(
+        self,
+        meetings,
+        city,
+        adapter,
+        *,
+        incomplete_identities: Optional[set[str]] = None,
+    ) -> Dict[str, int]:
         """Stage 1 at sync: archive the original of every document the synced
         meetings name, so R2 holds every source whether or not anything reads
         it yet. Text extraction stays with the corpus window and the processor.
@@ -445,6 +467,8 @@ class MeetingSyncOrchestrator:
         stats.update(already_archived=len(archived), deferred=len(deferred),
                      over_budget=max(0, len(pending) - budget))
 
+        if incomplete_identities is not None:
+            incomplete_identities.update(identity for identity, _ in pending[budget:])
         todo = iter(pending[:budget])
 
         async def worker() -> None:
@@ -462,6 +486,8 @@ class MeetingSyncOrchestrator:
                 except Exception as exc:
                     # Transient: left unrecorded so the next sync retries it.
                     stats["failed"] += 1
+                    if incomplete_identities is not None:
+                        incomplete_identities.add(identity)
                     logger.debug("sync archival failed", banana=city.banana,
                                  url=identity[:120], error=str(exc), error_type=type(exc).__name__)
 

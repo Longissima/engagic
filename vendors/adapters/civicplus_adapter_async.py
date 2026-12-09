@@ -30,7 +30,7 @@ from bs4 import BeautifulSoup
 from vendors.adapters.base_adapter_async import AsyncBaseAdapter, logger
 from vendors.adapters.parsers.civicplus_parser import explode_document_catalog, parse_civicplus_html
 from pipeline.protocols import MetricsCollector
-from exceptions import VendorHTTPError
+from exceptions import TunnelDownError, VendorHTTPError
 from config import config
 
 
@@ -451,6 +451,9 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                     outcomes = await self._bounded_gather(
                         [self._try_parse_packet_items(meeting) for meeting in to_enrich],
                         max_concurrent=4, return_exceptions=True)
+                    for outcome in outcomes:
+                        if isinstance(outcome, TunnelDownError):
+                            raise outcome
                     self.settle_listing_fingerprints(to_enrich, outcomes)
 
             logger.info(
@@ -522,6 +525,14 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
             if not any(s.get("url") == meeting["packet_url"] for s in sources):
                 sources.append({"type": "supplemental", "url": meeting["packet_url"],
                                 "label": meeting["title"]})
+        for parent in retained:
+            sources = parent.get("agenda_sources")
+            if sources and parent.get("listing_fingerprint"):
+                parent["listing_fingerprint"] = self.listing_fingerprint(
+                    parent["listing_fingerprint"],
+                    "supplements",
+                    *sorted(s["url"] for s in sources if s.get("url")),
+                )
         return retained
 
     def _dedupe_by_date(self, meetings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -578,6 +589,10 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
                 other = meeting if chosen is existing else existing
                 if other.get("minutes_url") and not chosen.get("minutes_url"):
                     chosen["minutes_url"] = other["minutes_url"]
+                    if chosen.get("listing_fingerprint"):
+                        chosen["listing_fingerprint"] = self.listing_fingerprint(
+                            chosen["listing_fingerprint"], "minutes", other["minutes_url"],
+                        )
                 if self._originals_only:
                     chosen['published_documents'] = list({d['url']: d for d in
                         chosen.get('published_documents', []) + other.get('published_documents', [])}.values())
@@ -1131,6 +1146,8 @@ class AsyncCivicPlusAdapter(AsyncBaseAdapter):
 
             return items
 
+        except TunnelDownError:
+            raise
         except Exception as e:
             settled = isinstance(e, VendorHTTPError) and e.status_code in {400, 404, 410}
             if self._originals_only and not settled:

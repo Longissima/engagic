@@ -36,9 +36,10 @@ import aiohttp
 from config import config, get_logger
 from database.db_postgres import Database
 from database.models import Jurisdiction
-from exceptions import VendorError
+from exceptions import TunnelDownError, VendorError
 from pipeline.fetcher import DEFERRED_RETRY_SECONDS, SyncStatus
 from vendors.factory import get_async_adapter
+from vendors.network_routes import routes_via_tunnel, tunnel_listening
 from vendors.rate_limiter_async import SLOTS, get_rate_limiter
 from vendors.session_manager_async import AsyncSessionManager
 
@@ -266,6 +267,9 @@ async def _get(
 ) -> Tuple[int, Dict[str, str], str]:
     """GET, or POST when json_body is given (eScribe's calendar is a POST).
     params may be a list of pairs for repeated keys."""
+    tunneled = await routes_via_tunnel(url)
+    if tunneled and not await tunnel_listening():
+        raise TunnelDownError("Residential tunnel is down", vendor=vendor)
     session = await AsyncSessionManager.get_session(vendor, url=url)
     await get_rate_limiter().wait_if_needed(vendor, url)
     method = "POST" if json_body is not None else "GET"
@@ -279,6 +283,8 @@ async def _get(
         # is a misconfigured slug, not an outage.
         raise SignalMissing(f"{type(exc).__name__}: {exc}") from exc
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        if tunneled and not await tunnel_listening(force=True):
+            raise TunnelDownError("Residential tunnel is down", vendor=vendor) from exc
         raise ProbeFailed(f"{type(exc).__name__}: {exc}") from exc
 
 
@@ -875,6 +881,7 @@ class PulseWatcher:
         self.sync_lanes: Dict[str, asyncio.Task] = {}
         self.counts: Dict[str, int] = {}
         self.sync_failures: Dict[str, Tuple[int, float]] = {}  # banana -> (failures, retry at, monotonic)
+        self.probe_deferred: Dict[str, float] = {}  # banana -> retry at, monotonic
         self._roster: List[Probe] = []
         self._roster_built_at = 0.0
 
@@ -895,7 +902,11 @@ class PulseWatcher:
             state = {}
         try:
             reading = await read_signal(probe, state)
+        except TunnelDownError:
+            self.probe_deferred[probe.banana] = time.monotonic() + _jittered(DEFERRED_RETRY_SECONDS)
+            return "deferred"
         except SignalMissing as exc:
+            self.probe_deferred.pop(probe.banana, None)
             await self.db.pulse.record_failure(
                 probe.banana, probe.signal, str(exc), unusable=True,
                 next_in_seconds=_jittered(failure_interval(0, unusable=True)),
@@ -903,6 +914,7 @@ class PulseWatcher:
             logger.info("pulse signal missing", banana=probe.banana, vendor=probe.vendor, reason=str(exc))
             return "missing"
         except ProbeFailed as exc:
+            self.probe_deferred.pop(probe.banana, None)
             failures = row.get("consecutive_failures", 0) + 1
             await self.db.pulse.record_failure(
                 probe.banana, probe.signal, str(exc), unusable=False,
@@ -911,6 +923,8 @@ class PulseWatcher:
             logger.warning("pulse probe failed", banana=probe.banana, vendor=probe.vendor,
                            failures=failures, error=str(exc))
             return "failed"
+
+        self.probe_deferred.pop(probe.banana, None)
 
         quiet_streak = 0 if reading.changed else row.get("quiet_streak", 0) + 1
         await self.db.pulse.record_success(
@@ -943,9 +957,12 @@ class PulseWatcher:
         probes = await self.roster()
         rows = await self.db.pulse.load_states([probe.banana for probe in probes])
         now = await self.db.pulse.get_database_now()
+        mono_now = time.monotonic()
         launched = []
         for probe in probes:
             if probe.banana in self.in_flight:
+                continue
+            if not force and self.probe_deferred.get(probe.banana, 0.0) > mono_now:
                 continue
             if not force and not is_due(rows.get(probe.banana), now):
                 continue
@@ -993,6 +1010,7 @@ class PulseWatcher:
             dirty=len(bananas),
             targeted=len(ranges),
             completed=len(completed),
+            deferred=len(deferred),
             cleared=cleared,
             backed_off=backed_off,
             meetings_found=sum(r.meetings_found for r in results),
