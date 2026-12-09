@@ -21,9 +21,14 @@ logger = get_logger(__name__).bind(component="vendor")
 # the same sites answer from the residential tunnel and Cloudflare-fronted
 # CivicPlus sites answer directly. Remove a range once a direct connect works
 # again; the tunnel carries home bandwidth and is paced accordingly
-# (rate_limiter_async.TUNNEL_DELAY).
+# (rate_limiter_async.TUNNEL_DELAY). The list is every net ARIN registers to
+# org ICONE-2 (whois.arin.net/rest/org/ICONE-2/nets, checked 2026-12-09);
+# 131.149.240.0/22 was missed at first and left Canby OR, Winchester KY and
+# others failing discovery with direct connects timing out.
 TUNNELED_NETWORKS = tuple(
-    ip_network(cidr) for cidr in ("208.90.188.0/22", "207.38.72.0/21", "192.196.0.0/24")
+    ip_network(cidr) for cidr in (
+        "208.90.188.0/22", "207.38.72.0/21", "192.196.0.0/24", "131.149.240.0/22",
+    )
 )
 
 # Hosts whose WAF challenges the VPS and answers only a browser TLS fingerprint
