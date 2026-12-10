@@ -62,9 +62,18 @@ from vendors.adapters.base_adapter_async import SYNC_DAYS_BACK, SYNC_DAYS_FORWAR
 logger = get_logger(__name__).bind(component="backfill_corpus_attachments")
 
 
-# Raw-URL anti-join is a cheap pre-filter only. Signed URLs differ from their
-# identity, so the authoritative check re-runs on identities in Python.
-CANDIDATES_SQL = """
+# Raw-URL + signed-URL identity pre-filter + failure-ledger anti-join.
+# Matches pipeline.utils.attachment_identity() for signed URLs (stripping query
+# params when a recognized signature marker is present) and skips permanent /
+# in-backoff failures in SQL so Python doesn't haul 70k already-handled rows.
+_IDENTITY_EXPR = """CASE
+    WHEN position('?' in (a->>'url')) > 0
+     AND (a->>'url') ~* '[?&](sig|x-amz-signature|signature|awsaccesskeyid)='
+    THEN split_part(a->>'url', '?', 1)
+    ELSE a->>'url'
+END"""
+
+CANDIDATES_SQL = f"""
     SELECT i.id AS item_id, m.banana, j.vendor, j.slug, m.date::date AS meeting_date,
            i.filter_reason, a AS attachment
     FROM items i
@@ -80,16 +89,23 @@ CANDIDATES_SQL = """
       AND ($6::text IS NULL OR j.state = $6)
       AND NOT EXISTS (
           SELECT 1 FROM (
-              SELECT b.text_key, b.extract_version, b.extract_method, b.ocr_pending_pages
-              FROM document_source s JOIN document_blob b USING (content_sha256)
-              WHERE s.source_identity = a->>'url'
+              SELECT s.content_sha256
+              FROM document_source s
+              WHERE s.source_identity = {_IDENTITY_EXPR}
               ORDER BY s.last_validated_at DESC NULLS LAST, s.first_seen DESC
               LIMIT 1
-          ) b
+          ) s
+          JOIN document_blob b ON b.content_sha256 = s.content_sha256
           WHERE b.text_key IS NOT NULL
             AND b.extract_version = ANY($5::text[])
             AND COALESCE(cardinality(b.ocr_pending_pages), 0) = 0
             AND COALESCE(b.extract_method, '') NOT LIKE '%-partial'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM document_ingest_failure f
+          WHERE f.source_identity = {_IDENTITY_EXPR}
+            AND f.extract_version = $7
+            AND (f.permanent OR (NOT $8::boolean AND f.retry_after > CURRENT_TIMESTAMP))
       )
     ORDER BY m.date DESC, i.id
 """
@@ -203,7 +219,7 @@ async def select_candidates(db, args) -> tuple[List[Candidate], Dict[str, int]]:
     async with db.pool.acquire() as conn:
         rows = await conn.fetch(
             CANDIDATES_SQL, args.since, args.until, args.bananas, args.skip_filtered,
-            COMPATIBLE_EXTRACT_VERSIONS, args.state,
+            COMPATIBLE_EXTRACT_VERSIONS, args.state, EXTRACT_VERSION, bool(args.retry_failures),
         )
 
     by_identity: Dict[str, Candidate] = {}

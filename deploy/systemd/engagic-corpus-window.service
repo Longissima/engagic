@@ -15,18 +15,22 @@ Wants=postgresql.service
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/engagic
-ExecStart=/root/.local/bin/uv run python scripts/backfill_corpus_attachments.py --sync-window --skip-filtered --limit 2000 --concurrency 3
+ExecStart=/opt/engagic/.venv/bin/python scripts/backfill_corpus_attachments.py --sync-window --skip-filtered --limit 2000 --concurrency 2
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONPATH=/opt/engagic
 Environment=MALLOC_ARENA_MAX=2
+Environment=ENGAGIC_POSTGRES_POOL_MAX_SIZE=4
 # Extraction children share this cgroup; the admission budget stays under MemoryMax.
-Environment=ENGAGIC_WORK_MEMORY_BUDGET_MB=1100
+Environment=ENGAGIC_WORK_MEMORY_BUDGET_MB=650
+Environment=ENGAGIC_EXTRACTION_MIN_AVAILABLE_MB=350
 EnvironmentFile=-/opt/engagic/.env
 EnvironmentFile=-/opt/engagic/.llm_secrets
+EnvironmentFile=/etc/default/pgbouncer-client-port
 LimitNOFILE=65536
-MemoryHigh=1200M
-MemoryMax=1600M
+PrivateTmp=yes
+MemoryHigh=700M
+MemoryMax=1000M
 CPUWeight=20
 IOWeight=20
 TimeoutStartSec=3h

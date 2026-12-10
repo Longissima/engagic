@@ -13,17 +13,22 @@ Wants=postgresql.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/engagic
-ExecStart=/root/.local/bin/uv run python -m pipeline.conductor pulse
+ExecStart=/opt/engagic/.venv/bin/python -m pipeline.conductor pulse
 Restart=always
 RestartSec=30
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONPATH=/opt/engagic
+Environment=MALLOC_ARENA_MAX=2
+Environment=ENGAGIC_POSTGRES_POOL_MAX_SIZE=4
+Environment=ENGAGIC_CITY_SYNC_CONCURRENCY=3
 EnvironmentFile=-/opt/engagic/.env
 EnvironmentFile=-/opt/engagic/.llm_secrets
+EnvironmentFile=/etc/default/pgbouncer-client-port
 LimitNOFILE=65536
-MemoryHigh=2500M
-MemoryMax=3G
+PrivateTmp=yes
+MemoryHigh=700M
+MemoryMax=1100M
 # Background ingestion yields to the API and Postgres under contention (weight
 # 20 vs the default 100) and still takes the whole box when it is idle. Pulse
 # and sweep chunk and OCR PDFs inline; with every vendor lane busy they held
