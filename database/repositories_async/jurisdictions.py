@@ -559,14 +559,14 @@ class JurisdictionRepository(BaseRepository):
             """
             SELECT
                 requested.banana,
-                COUNT(m.id) FILTER (
-                    WHERE m.date >= NOW() - INTERVAL '1 day' * $2
-                ) AS recent_meetings,
+                COUNT(m.id) AS recent_meetings,
                 jurisdiction.last_synced_at
             FROM unnest($1::text[]) AS requested(banana)
             LEFT JOIN jurisdictions AS jurisdiction
               ON jurisdiction.banana = requested.banana
-            LEFT JOIN meetings m ON m.banana = requested.banana
+            LEFT JOIN meetings m
+              ON m.banana = requested.banana
+             AND m.date >= NOW() - INTERVAL '1 day' * $2
             GROUP BY requested.banana, jurisdiction.last_synced_at
             """,
             unique_bananas,

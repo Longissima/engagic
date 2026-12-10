@@ -34,10 +34,9 @@ logger = get_logger(__name__).bind(component="engagic")
 
 # Shutdown polling interval (seconds)
 PROCESSOR_RESTART_DELAY_SECONDS = 10
-# Daemons (pulse, sweep) finish a sync cycle every few minutes per lane; one
-# ANALYZE per process per window keeps the planner current without running
-# it after every small batch.
-ANALYZE_MIN_INTERVAL_SECONDS = 600
+# Autovacuum/autoanalyze handles routine stats once per-table scale factors are
+# tuned; manual ANALYZE across 11GB+ tables every 10 minutes caused 1,660 runs/week.
+ANALYZE_MIN_INTERVAL_SECONDS = 21600
 PROCESSOR_ANALYZER_ERROR = (
     "Analyzer not available; use the fetcher command for sync-only service"
 )

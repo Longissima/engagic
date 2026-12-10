@@ -332,25 +332,21 @@ async def get_state_matters(
         async with db.pool.acquire() as conn:
             # Build query with optional topic filter
             if topic:
-                # PostgreSQL uses JSONB @> operator or jsonb_array_elements for topic filtering
                 matters = await conn.fetch(
                     """
                     SELECT
                         m.*,
                         c.name as city_name,
-                        c.banana,
-                        COUNT(i.id) as appearance_count
+                        c.banana
                     FROM city_matters m
                     JOIN jurisdictions c ON m.banana = c.banana
-                    LEFT JOIN items i ON i.matter_id = m.id
                     WHERE c.state = $1
-                    AND m.canonical_topics::text LIKE $2
-                    GROUP BY m.id, c.name, c.banana
-                    HAVING COUNT(i.id) >= 2
-                    ORDER BY m.last_seen DESC
+                    AND m.appearance_count >= 2
+                    AND m.canonical_topics @> jsonb_build_array($2::text)
+                    ORDER BY m.last_seen DESC NULLS LAST
                     LIMIT $3
                     """,
-                    state_code, f'%"{topic}"%', limit
+                    state_code, topic, limit
                 )
             else:
                 matters = await conn.fetch(
@@ -358,15 +354,12 @@ async def get_state_matters(
                     SELECT
                         m.*,
                         c.name as city_name,
-                        c.banana,
-                        COUNT(i.id) as appearance_count
+                        c.banana
                     FROM city_matters m
                     JOIN jurisdictions c ON m.banana = c.banana
-                    LEFT JOIN items i ON i.matter_id = m.id
                     WHERE c.state = $1
-                    GROUP BY m.id, c.name, c.banana
-                    HAVING COUNT(i.id) >= 2
-                    ORDER BY m.last_seen DESC
+                    AND m.appearance_count >= 2
+                    ORDER BY m.last_seen DESC NULLS LAST
                     LIMIT $2
                     """,
                     state_code, limit
@@ -406,15 +399,11 @@ async def get_state_matters(
             # Get total count of recurring matters (not limited by pagination)
             total_recurring_count = await conn.fetchval(
                 """
-                SELECT COUNT(*) FROM (
-                    SELECT m.id
-                    FROM city_matters m
-                    JOIN jurisdictions c ON m.banana = c.banana
-                    LEFT JOIN items i ON i.matter_id = m.id
-                    WHERE c.state = $1
-                    GROUP BY m.id
-                    HAVING COUNT(i.id) >= 2
-                ) subq
+                SELECT COUNT(*)
+                FROM city_matters m
+                JOIN jurisdictions c ON m.banana = c.banana
+                WHERE c.state = $1
+                  AND m.appearance_count >= 2
                 """,
                 state_code
             )

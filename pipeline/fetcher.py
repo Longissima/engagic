@@ -1,6 +1,10 @@
 """Pipeline Fetcher - City sync and vendor routing"""
 
 import asyncio
+import ctypes
+import gc
+import os
+import sys
 import time
 import random
 from datetime import datetime
@@ -30,7 +34,29 @@ logger = get_logger(__name__).bind(component="fetcher")
 # Concurrent cities per vendor - balances throughput vs vendor politeness.
 # Legistar dominates the long tail (~30 cities, 4 req/matter), so this is mainly
 # its dial. 8 stays under the legistar rate limiter's 12 slots (rate_limiter_async.py).
-CITY_SYNC_CONCURRENCY = 8
+CITY_SYNC_CONCURRENCY = max(1, int(os.getenv("ENGAGIC_CITY_SYNC_CONCURRENCY", "8")))
+
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+    _LIBC.malloc_trim(0)
+except Exception:
+    _LIBC = None
+
+
+def _reclaim_process_memory() -> None:
+    """Flush PyMuPDF's global C store and release freed glibc heap pages."""
+    fitz_mod = sys.modules.get("fitz")
+    if fitz_mod is not None:
+        try:
+            fitz_mod.TOOLS.store_shrink(100)
+        except Exception:
+            pass
+    gc.collect()
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
 
 
 # A targeted sync covers [start, end) midnight dates instead of the default
@@ -137,25 +163,29 @@ class Fetcher:
         self._running = True
         self.meeting_sync = MeetingSyncOrchestrator(db)
         self._chunker_hints_seeded = False
+        self._chunker_hints_lock = asyncio.Lock()
 
     async def _ensure_chunker_hints(self) -> None:
         """Seed the router's sticky per-city rungs from persisted audits.
 
         Once per Fetcher lifetime on success; a failed read retries on the
-        next sync run instead of leaving hints cold until restart. After
-        seeding, the registry self-updates in-process as cities chunk, and
-        each win re-persists via the queue audit trail.
+        next sync run instead of leaving hints cold until restart. Guarded by
+        an asyncio.Lock so parallel vendor lanes do not thundering-herd the
+        600MB queue table simultaneously at startup.
         """
         if self._chunker_hints_seeded:
             return
-        try:
-            rows = await self.db.queue.get_chunker_hints()
-            count = seed_city_hints(rows)
-            self._chunker_hints_seeded = True
-            if count:
-                logger.info("seeded chunker routing hints", count=count)
-        except Exception as e:
-            logger.warning("chunker hint seeding failed, will retry next sync", error=str(e))
+        async with self._chunker_hints_lock:
+            if self._chunker_hints_seeded:
+                return
+            try:
+                rows = await self.db.queue.get_chunker_hints()
+                count = seed_city_hints(rows)
+                self._chunker_hints_seeded = True
+                if count:
+                    logger.info("seeded chunker routing hints", count=count)
+            except Exception as e:
+                logger.warning("chunker hint seeding failed, will retry next sync", error=str(e))
 
     @property
     def is_running(self) -> bool:
@@ -297,6 +327,7 @@ class Fetcher:
         if self.failed_cities:
             logger.warning("cities failed during sync", failed_cities=sorted(self.failed_cities))
 
+        _reclaim_process_memory()
         return results
 
     async def sync_city(self, city_banana: str) -> SyncResult:

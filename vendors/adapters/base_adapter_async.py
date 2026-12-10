@@ -1046,27 +1046,30 @@ class AsyncBaseAdapter:
                         doc = fitz.open(tmp_path)
                         links = []
                         seen = set()
-                        for page in doc:
-                            for link in page.get_links():
-                                if link.get("kind") != 2:
-                                    continue
-                                uri = link.get("uri", "")
-                                if not uri:
-                                    continue
-                                uri = _normalize_link_url(uri)
-                                if uri in seen or uri == primary_url:
-                                    continue
-                                if not any(p in uri.lower() for p in self._ATTACHMENT_URL_PATTERNS):
-                                    continue
-                                seen.add(uri)
-                                bbox = link.get("from", fitz.Rect())
-                                name = _get_pdf_link_display_text(page, fitz.Rect(bbox))
-                                links.append({
-                                    "name": name or "Attachment",
-                                    "url": uri,
-                                    "type": "pdf" if ".pdf" in uri.lower() else "unknown",
-                                })
-                        doc.close()
+                        try:
+                            for page in doc:
+                                for link in page.get_links():
+                                    if link.get("kind") != 2:
+                                        continue
+                                    uri = link.get("uri", "")
+                                    if not uri:
+                                        continue
+                                    uri = _normalize_link_url(uri)
+                                    if uri in seen or uri == primary_url:
+                                        continue
+                                    if not any(p in uri.lower() for p in self._ATTACHMENT_URL_PATTERNS):
+                                        continue
+                                    seen.add(uri)
+                                    bbox = link.get("from", fitz.Rect())
+                                    name = _get_pdf_link_display_text(page, fitz.Rect(bbox))
+                                    links.append({
+                                        "name": name or "Attachment",
+                                        "url": uri,
+                                        "type": "pdf" if ".pdf" in uri.lower() else "unknown",
+                                    })
+                        finally:
+                            doc.close()
+                            fitz.TOOLS.store_shrink(100)
                         return links
 
                     embedded = await asyncio.to_thread(_extract_links)

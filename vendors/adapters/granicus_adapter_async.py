@@ -1054,32 +1054,35 @@ class AsyncGranicusAdapter(AsyncBaseAdapter):
                     doc = fitz.open(tmp_path)
                     links = []
                     seen_urls = set()
-                    for page in doc:
-                        for link in page.get_links():
-                            if link.get("kind") != 2:
-                                continue
-                            uri = link.get("uri", "")
-                            if not uri or uri in seen_urls:
-                                continue
-                            # Only keep attachment-like URLs (S3, PDFs, etc.)
-                            if not any(pat in uri.lower() for pat in [
-                                "s3.amazonaws.com", ".pdf", "/uploads/attachment",
-                                "/attachments/", "cloudfront.net",
-                            ]):
-                                continue
-                            # Skip if it's the staff report URL itself
-                            if uri == staff_report_url:
-                                continue
-                            seen_urls.add(uri)
-                            # Extract display text for the link
-                            bbox = link.get("from", fitz.Rect())
-                            name = self._get_pdf_link_text(page, fitz.Rect(bbox))
-                            links.append({
-                                "name": name or "Attachment",
-                                "url": uri,
-                                "type": "pdf" if ".pdf" in uri.lower() else "unknown",
-                            })
-                    doc.close()
+                    try:
+                        for page in doc:
+                            for link in page.get_links():
+                                if link.get("kind") != 2:
+                                    continue
+                                uri = link.get("uri", "")
+                                if not uri or uri in seen_urls:
+                                    continue
+                                # Only keep attachment-like URLs (S3, PDFs, etc.)
+                                if not any(pat in uri.lower() for pat in [
+                                    "s3.amazonaws.com", ".pdf", "/uploads/attachment",
+                                    "/attachments/", "cloudfront.net",
+                                ]):
+                                    continue
+                                # Skip if it's the staff report URL itself
+                                if uri == staff_report_url:
+                                    continue
+                                seen_urls.add(uri)
+                                # Extract display text for the link
+                                bbox = link.get("from", fitz.Rect())
+                                name = self._get_pdf_link_text(page, fitz.Rect(bbox))
+                                links.append({
+                                    "name": name or "Attachment",
+                                    "url": uri,
+                                    "type": "pdf" if ".pdf" in uri.lower() else "unknown",
+                                })
+                    finally:
+                        doc.close()
+                        fitz.TOOLS.store_shrink(100)
                     return links
 
                 embedded_attachments = await asyncio.to_thread(_extract_links)

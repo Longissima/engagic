@@ -72,6 +72,7 @@ CANDIDATES_SQL = """
     JOIN jurisdictions j ON j.banana = m.banana
     CROSS JOIN LATERAL jsonb_array_elements(i.attachments) a
     WHERE jsonb_typeof(i.attachments) = 'array'
+      AND i.attachments != '[]'::jsonb
       AND m.date >= $1::date
       AND ($2::date IS NULL OR m.date < $2::date + 1)
       AND ($3::text[] IS NULL OR m.banana = ANY($3::text[]))

@@ -114,6 +114,8 @@ class Database:
         # makes the refresh single-flight within this process.
         self._platform_metrics_cache: Optional[tuple[float, dict]] = None
         self._platform_metrics_lock = asyncio.Lock()
+        self._stats_cache: Optional[tuple[float, dict]] = None
+        self._stats_lock = asyncio.Lock()
 
         logger.info("database initialized with repositories", pool_size=f"{pool._minsize}-{pool._maxsize}")
 
@@ -267,8 +269,8 @@ class Database:
             logger.info(f"refreshed planner statistics: {', '.join(analyzed)}")
         return analyzed
 
-    async def get_stats(self) -> dict:
-        """Get database statistics for monitoring.
+    async def get_stats(self, *, max_age_seconds: float = 300.0) -> dict:
+        """Get database statistics for monitoring (cached per process for 5 min).
 
         A meeting counts as "summarized" if it has either a meeting-level summary
         (legacy pymupdf_gemini path that summarizes the whole packet PDF) OR at
@@ -276,23 +278,31 @@ class Database:
         meetings.summary undercounts ~5x because the modern pipeline never writes
         that column -- it writes per-item summaries to items.summary.
         """
-        async with self.pool.acquire() as conn:
-            result = await conn.fetchrow("""
-                SELECT
-                    (SELECT COUNT(*) FROM jurisdictions WHERE status = 'active') as active_cities,
-                    (SELECT COUNT(*) FROM meetings) as total_meetings,
-                    (SELECT COUNT(*) FROM meetings m WHERE
-                         m.summary IS NOT NULL
-                         OR EXISTS (SELECT 1 FROM items i WHERE i.meeting_id = m.id AND i.summary IS NOT NULL)
-                    ) as summarized_meetings,
-                    (SELECT COUNT(*) FROM meetings WHERE processing_status = 'pending') as pending_meetings
-            """)
+        cached = self._stats_cache
+        if cached is not None and (time.monotonic() - cached[0]) < max_age_seconds:
+            return dict(cached[1])
+        async with self._stats_lock:
+            cached = self._stats_cache
+            if cached is not None and (time.monotonic() - cached[0]) < max_age_seconds:
+                return dict(cached[1])
+            async with self.pool.acquire() as conn:
+                result = await conn.fetchrow("""
+                    SELECT
+                        (SELECT COUNT(*) FROM jurisdictions WHERE status = 'active') as active_cities,
+                        (SELECT COUNT(*) FROM meetings) as total_meetings,
+                        (SELECT COUNT(*) FROM meetings m WHERE
+                             m.summary IS NOT NULL
+                             OR EXISTS (SELECT 1 FROM items i WHERE i.meeting_id = m.id AND i.summary IS NOT NULL)
+                        ) as summarized_meetings,
+                        (SELECT COUNT(*) FROM meetings WHERE processing_status = 'pending') as pending_meetings
+                """)
 
-            stats = dict(result)
-            total = stats['total_meetings']
-            summarized = stats['summarized_meetings']
-            stats['summary_rate'] = f"{summarized / total * 100:.1f}%" if total > 0 else "0%"
-            return stats
+                stats = dict(result)
+                total = stats['total_meetings']
+                summarized = stats['summarized_meetings']
+                stats['summary_rate'] = f"{summarized / total * 100:.1f}%" if total > 0 else "0%"
+                self._stats_cache = (time.monotonic(), stats)
+                return dict(stats)
 
     # Platform metrics are a snapshot in platform_metrics_snapshot, recomputed
     # off the request path. The pass reads all of items (10 GB, 7.3M rows on
