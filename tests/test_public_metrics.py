@@ -14,12 +14,14 @@ class MetricsDatabaseStub(Database):
         self._platform_metrics_lock = asyncio.Lock()
         self.calls: Counter[str] = Counter()
         self.snapshot: dict | None = None
+        self.jurisdiction_stats: list[dict] | None = None
 
     async def _read_platform_metrics_snapshot(self):
         return self.snapshot
 
-    async def _write_platform_metrics_snapshot(self, metrics, elapsed_ms):
+    async def _write_platform_metrics_snapshot(self, metrics, elapsed_ms, jurisdiction_stats=None):
         self.snapshot = {"metrics": metrics, "age_seconds": 0.0}
+        self.jurisdiction_stats = jurisdiction_stats
 
     async def _fetch_platform_metrics_rows(self):
         await asyncio.sleep(0.01)
@@ -34,6 +36,9 @@ class MetricsDatabaseStub(Database):
             "item_trend": [2] * 8,
             "matter_trend": [3] * 8,
             "summary_trend": [4] * 8,
+            "jurisdiction_stats": [
+                {"banana": "austinTX", "meeting_count": 10, "item_count": 20, "last_meeting": "2026-12-01"}
+            ],
         }
         infrastructure = {"committees": 3}
         votes = {
@@ -68,6 +73,10 @@ async def test_platform_metrics_bootstrap_is_single_flight():
     assert first["meeting_summary_rate"] == 40.0
     assert first["item_summary_rate"] == 60.0
     assert first["total_pop"] == 2_000_000 and type(first["total_pop"]) is int
+    assert "jurisdiction_stats" not in first
+    assert db.jurisdiction_stats == [
+        {"banana": "austinTX", "meeting_count": 10, "item_count": 20, "last_meeting": "2026-12-01"}
+    ]
     assert first["trends"] == {
         "meetings": [1] * 8,
         "items": [2] * 8,
@@ -107,6 +116,8 @@ def test_content_snapshot_scans_items_heap_once():
     assert query.count("FROM items i") == 1
     assert "FROM item_flags" in query
     assert "MATERIALIZED" in query
+    assert "jurisdiction_stats_rollup" in query
+    assert "FILTER (WHERE date <= NOW())" in query
 
 
 @pytest.mark.asyncio

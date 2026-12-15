@@ -376,6 +376,9 @@ class Database:
                 SELECT
                     meeting_id,
                     COUNT(*) AS item_count,
+                    COUNT(*) FILTER (
+                        WHERE has_content AND NOT has_matter_content
+                    ) AS standalone_summary_count,
                     BOOL_OR(has_summary) AS has_summary,
                     BOOL_OR(has_content) AS has_content,
                     BOOL_OR(has_matter_content) AS has_matter_content
@@ -424,6 +427,8 @@ class Database:
                     m.banana,
                     m.created_at,
                     m.date,
+                    m.title IS NOT NULL AND m.title != ''
+                        AND m.date IS NOT NULL AS is_synced,
                     m.packet_url IS NOT NULL AND m.packet_url != '' AS has_packet,
                     m.summary IS NOT NULL AND m.summary != '' AS has_meeting_content,
                     m.summary IS NOT NULL
@@ -431,7 +436,8 @@ class Database:
                     (m.summary IS NOT NULL AND m.summary != '')
                         OR COALESCE(s.has_content, FALSE)
                         OR COALESCE(s.has_matter_content, FALSE) AS has_content,
-                    COALESCE(s.item_count, 0) AS item_count
+                    COALESCE(s.item_count, 0) AS item_count,
+                    COALESCE(s.standalone_summary_count, 0) AS standalone_summary_count
                 FROM meetings m
                 LEFT JOIN item_stats s ON s.meeting_id = m.id
             ),
@@ -585,6 +591,65 @@ class Database:
                     ORDER BY COUNT(*) DESC, j.kind
                     LIMIT 10
                 ) t
+            ),
+            -- Per-jurisdiction counts and coverage tier derived from the already-materialized
+            -- meeting_flags and matter_flags so /api/map-stats, /api/city-coverage, and
+            -- motioncount's directory + coverage endpoints read a small table instead of re-scanning items.
+            per_banana_meetings AS (
+                SELECT
+                    banana,
+                    COUNT(*)::int AS meeting_count,
+                    COALESCE(SUM(item_count), 0)::bigint AS item_count,
+                    MAX(date) FILTER (WHERE date <= NOW())::date AS last_meeting,
+                    COUNT(*) FILTER (WHERE is_synced)::int AS synced_meeting_count,
+                    COUNT(*) FILTER (WHERE has_meeting_content)::int AS meeting_summary_count,
+                    COALESCE(SUM(standalone_summary_count), 0)::int AS item_summary_count
+                FROM meeting_flags
+                GROUP BY banana
+            ),
+            per_banana_matters AS (
+                SELECT
+                    banana,
+                    COUNT(*)::int AS matter_summary_count
+                FROM matter_flags
+                WHERE has_content
+                GROUP BY banana
+            ),
+            jurisdiction_stats_rollup AS (
+                SELECT COALESCE(JSONB_AGG(JSONB_BUILD_OBJECT(
+                    'banana', t.banana,
+                    'meeting_count', t.meeting_count,
+                    'item_count', t.item_count,
+                    'last_meeting', t.last_meeting,
+                    'synced_meeting_count', t.synced_meeting_count,
+                    'coverage_type', t.coverage_type,
+                    'summary_count', t.summary_count
+                )), '[]'::JSONB) AS jurisdiction_stats
+                FROM (
+                    SELECT
+                        COALESCE(m.banana, mat.banana) AS banana,
+                        COALESCE(m.meeting_count, 0) AS meeting_count,
+                        COALESCE(m.item_count, 0)::bigint AS item_count,
+                        m.last_meeting,
+                        COALESCE(m.synced_meeting_count, 0) AS synced_meeting_count,
+                        CASE
+                            WHEN COALESCE(mat.matter_summary_count, 0) > 0 THEN 'matter'
+                            WHEN COALESCE(m.item_summary_count, 0) > 0 THEN 'item'
+                            WHEN COALESCE(m.meeting_summary_count, 0) > 0 THEN 'monolithic'
+                            WHEN COALESCE(m.synced_meeting_count, 0) > 0 THEN 'synced'
+                            ELSE 'pending'
+                        END AS coverage_type,
+                        CASE
+                            WHEN COALESCE(mat.matter_summary_count, 0) > 0
+                                THEN mat.matter_summary_count + COALESCE(m.item_summary_count, 0)
+                            WHEN COALESCE(m.item_summary_count, 0) > 0 THEN m.item_summary_count
+                            WHEN COALESCE(m.meeting_summary_count, 0) > 0 THEN m.meeting_summary_count
+                            WHEN COALESCE(m.synced_meeting_count, 0) > 0 THEN m.synced_meeting_count
+                            ELSE 0
+                        END AS summary_count
+                    FROM per_banana_meetings m
+                    FULL OUTER JOIN per_banana_matters mat ON mat.banana = m.banana
+                ) t
             )
         SELECT
             ir.*,
@@ -593,6 +658,7 @@ class Database:
             jr.*,
             cr.coverage_by_class,
             kr.top_kinds,
+            jsr.jurisdiction_stats,
             (
                 SELECT ARRAY_AGG(COALESCE(iw.cnt, 0) ORDER BY w.week_start)
                 FROM weeks w LEFT JOIN item_weekly iw ON iw.wk = w.week_start
@@ -615,6 +681,7 @@ class Database:
         CROSS JOIN jurisdiction_rollup jr
         CROSS JOIN class_rollup cr
         CROSS JOIN kind_rollup kr
+        CROSS JOIN jurisdiction_stats_rollup jsr
     """
 
     _PLATFORM_METRICS_INFRASTRUCTURE = """
@@ -821,16 +888,70 @@ class Database:
             FROM platform_metrics_snapshot WHERE id = 1
         """)
 
-    async def _write_platform_metrics_snapshot(self, metrics: dict, elapsed_ms: int) -> None:
-        await self.pool.execute("""
-            INSERT INTO platform_metrics_snapshot (id, metrics, computed_at, elapsed_ms)
-            VALUES (1, $1, NOW(), $2)
-            ON CONFLICT (id) DO UPDATE
-            SET metrics = EXCLUDED.metrics, computed_at = EXCLUDED.computed_at,
-                elapsed_ms = EXCLUDED.elapsed_ms
-        """, metrics, elapsed_ms)
+    async def _write_platform_metrics_snapshot(
+        self,
+        metrics: dict,
+        elapsed_ms: int,
+        jurisdiction_stats: Optional[list[dict]] = None,
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("""
+                    INSERT INTO platform_metrics_snapshot (id, metrics, computed_at, elapsed_ms)
+                    VALUES (1, $1, NOW(), $2)
+                    ON CONFLICT (id) DO UPDATE
+                    SET metrics = EXCLUDED.metrics, computed_at = EXCLUDED.computed_at,
+                        elapsed_ms = EXCLUDED.elapsed_ms
+                """, metrics, elapsed_ms)
+                if jurisdiction_stats is not None:
+                    # Guarded upsert: unchanged jurisdictions produce zero dead tuples.
+                    await conn.execute("""
+                        INSERT INTO jurisdiction_stats_snapshot (
+                            banana, meeting_count, item_count, last_meeting,
+                            synced_meeting_count, coverage_type, summary_count, computed_at
+                        )
+                        SELECT x.banana, x.meeting_count, x.item_count, x.last_meeting,
+                               x.synced_meeting_count, x.coverage_type, x.summary_count, NOW()
+                        FROM jsonb_to_recordset($1::jsonb) AS x(
+                            banana text,
+                            meeting_count integer,
+                            item_count bigint,
+                            last_meeting date,
+                            synced_meeting_count integer,
+                            coverage_type text,
+                            summary_count integer
+                        )
+                        ON CONFLICT (banana) DO UPDATE
+                        SET meeting_count = EXCLUDED.meeting_count,
+                            item_count = EXCLUDED.item_count,
+                            last_meeting = EXCLUDED.last_meeting,
+                            synced_meeting_count = EXCLUDED.synced_meeting_count,
+                            coverage_type = EXCLUDED.coverage_type,
+                            summary_count = EXCLUDED.summary_count,
+                            computed_at = EXCLUDED.computed_at
+                        WHERE (jurisdiction_stats_snapshot.meeting_count,
+                               jurisdiction_stats_snapshot.item_count,
+                               jurisdiction_stats_snapshot.last_meeting,
+                               jurisdiction_stats_snapshot.synced_meeting_count,
+                               jurisdiction_stats_snapshot.coverage_type,
+                               jurisdiction_stats_snapshot.summary_count)
+                           IS DISTINCT FROM
+                              (EXCLUDED.meeting_count,
+                               EXCLUDED.item_count,
+                               EXCLUDED.last_meeting,
+                               EXCLUDED.synced_meeting_count,
+                               EXCLUDED.coverage_type,
+                               EXCLUDED.summary_count)
+                    """, jurisdiction_stats)
+                    await conn.execute("""
+                        DELETE FROM jurisdiction_stats_snapshot
+                        WHERE banana NOT IN (
+                            SELECT x.banana
+                            FROM jsonb_to_recordset($1::jsonb) AS x(banana text)
+                        )
+                    """, jurisdiction_stats)
 
-    async def _compute_platform_metrics(self) -> dict:
+    async def _compute_platform_metrics(self) -> tuple[dict, Optional[list[dict]]]:
         content, infrastructure, votes, coverage = await self._fetch_platform_metrics_rows()
 
         # SUM over bigint returns numeric; the snapshot is JSON.
@@ -840,6 +961,8 @@ class Database:
             for row in (content, infrastructure, votes, coverage)
             for key, value in dict(row).items()
         }
+        # Kept out of platform_metrics_snapshot.metrics so /api/platform-metrics stays compact.
+        jurisdiction_stats = metrics.pop('jurisdiction_stats', None)
 
         # Rates use the processed-meeting denominator, not every item ever seen
         if metrics['meetings'] > 0:
@@ -865,7 +988,7 @@ class Database:
             'votes': metrics.pop('vote_trend'),
             'summaries': metrics.pop('summary_trend'),
         }
-        return metrics
+        return metrics, jurisdiction_stats
 
     async def refresh_platform_metrics(self, *, min_age_seconds: float = 0) -> dict:
         """Recompute the snapshot unless one younger than min_age_seconds exists.
@@ -880,9 +1003,9 @@ class Database:
                 metrics = row['metrics']
             else:
                 started = time.monotonic()
-                metrics = await self._compute_platform_metrics()
+                metrics, jurisdiction_stats = await self._compute_platform_metrics()
                 elapsed_ms = round((time.monotonic() - started) * 1000)
-                await self._write_platform_metrics_snapshot(metrics, elapsed_ms)
+                await self._write_platform_metrics_snapshot(metrics, elapsed_ms, jurisdiction_stats)
                 logger.info("platform metrics computed", elapsed_ms=elapsed_ms)
             self._platform_metrics_cache = (time.monotonic(), metrics)
             return metrics
