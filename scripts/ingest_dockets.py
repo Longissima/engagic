@@ -30,7 +30,6 @@ import shutil
 import sys
 import time
 from collections import defaultdict
-from datetime import date
 from pathlib import Path
 from typing import Dict, Set
 
@@ -43,14 +42,12 @@ from corpus.store import get_corpus
 from database.db_postgres import Database
 from exceptions import VendorHTTPError
 from pipeline.document_acquisition import ArchiveDocumentUnavailable
-from database.id_generation import generate_docket_filing_id, generate_docket_id
-from database.models import AttachmentInfo, Docket, DocketFiling
-from pipeline.utils import attachment_identity, hash_attachments_fast
+from pipeline.utils import attachment_identity
 from scripts.ingest_publications import ensure_body
 from vendors.adapters.custom.dockets_adapter_async import (
     BotWallError,
-    RawDocket,
     RawFiling,
+    docket_to_models as to_models,
     load_systems,
     system_adapter,
 )
@@ -59,31 +56,6 @@ from vendors.session_manager_async import AsyncSessionManager
 logger = get_logger(__name__).bind(component="ingest_dockets")
 
 DISK_FLOOR_BYTES = 4_000 * 1024 * 1024
-
-
-def attachment_type(name: str, url: str) -> str:
-    ext = (name if "." in name else url.split("?", 1)[0]).rsplit(".", 1)[-1].lower()
-    return {"pdf": "pdf", "doc": "doc", "docx": "doc", "rtf": "doc", "xls": "spreadsheet",
-            "xlsx": "spreadsheet", "csv": "spreadsheet"}.get(ext, "unknown")
-
-
-def to_models(banana: str, system: str, raw: RawDocket) -> tuple[Docket, list[DocketFiling]]:
-    docket_id = generate_docket_id(banana, system, raw.case_key)
-    ordered = sorted(raw.filings, key=lambda f: (f.filed_on is None, f.filed_on or date.min, f.vendor_filing_id))
-    filings = []
-    for sequence, f in enumerate(ordered, 1):
-        attachments = [AttachmentInfo(name=d.name or "document", url=d.url, type=attachment_type(d.name, d.url))
-                       for d in f.documents]
-        filings.append(DocketFiling(
-            id=generate_docket_filing_id(docket_id, f.vendor_filing_id), docket_id=docket_id,
-            vendor_filing_id=f.vendor_filing_id, sequence=sequence, title=f.title, filing_type=f.filing_type,
-            description=f.description, filer=f.filer, filed_on=f.filed_on, attachments=attachments,
-            attachment_hash=hash_attachments_fast(attachments) or None))
-    dates = [f.filed_on for f in ordered if f.filed_on]
-    docket = Docket(id=docket_id, banana=banana, system=system, case_key=raw.case_key, url=raw.url,
-                    docket_number=raw.docket_number, title=raw.title, first_filed_on=min(dates, default=None),
-                    last_filed_on=max(dates, default=None), filing_count=len(filings))
-    return docket, filings
 
 
 def checkpoint_path(system: str) -> Path:

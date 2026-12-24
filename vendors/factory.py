@@ -26,6 +26,7 @@ from vendors.adapters.custom.chicago_adapter_async import AsyncChicagoAdapter
 from vendors.adapters.custom.menlopark_adapter_async import AsyncMenloParkAdapter
 from vendors.adapters.custom.ross_adapter_async import AsyncRossAdapter
 from vendors.adapters.custom.selfhosted_adapter_async import AsyncSelfHostedAdapter
+from vendors.adapters.custom.dockets_adapter_async import AsyncDocketsAdapter
 from vendors.adapters.visioninternet_adapter_async import AsyncVisionInternetAdapter
 from vendors.adapters.agendaonline_adapter_async import AsyncAgendaOnlineAdapter
 from vendors.adapters.destiny_adapter_async import AsyncDestinyAdapter
@@ -53,6 +54,7 @@ VENDOR_ADAPTERS = {
     "menlopark": AsyncMenloParkAdapter,
     "ross": AsyncRossAdapter,
     "selfhosted": AsyncSelfHostedAdapter,
+    "dockets": AsyncDocketsAdapter,
     "visioninternet": AsyncVisionInternetAdapter,
     "agendaonline": AsyncAgendaOnlineAdapter,
     "destiny": AsyncDestinyAdapter,

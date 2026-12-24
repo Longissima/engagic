@@ -412,6 +412,8 @@ class Fetcher:
             # Corpus provenance: adapters only know (vendor, slug); stamp the
             # jurisdiction so archived bytes record which government they're from.
             adapter.banana = city.banana
+            if hasattr(adapter, "bind_dockets_repo"):
+                adapter.bind_dockets_repo(self.db.dockets)
         except (VendorError, ValueError) as e:
             result.status = SyncStatus.SKIPPED
             result.error_message = str(e)
