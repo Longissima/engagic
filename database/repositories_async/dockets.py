@@ -143,11 +143,11 @@ class DocketRepository(BaseRepository):
         return {r["vendor_filing_id"] for r in rows}
 
     async def get_max_filing_sequence(self, docket_id: str) -> int:
-        val = await self._fetchval(
-            "SELECT COALESCE(MAX(sequence), 0) FROM docket_filings WHERE docket_id = $1",
+        row = await self._fetchrow(
+            "SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM docket_filings WHERE docket_id = $1",
             docket_id,
         )
-        return int(val or 0)
+        return int(row["max_seq"]) if row else 0
 
     async def get_system_case_keys(self, system: str) -> List[str]:
         """All stored case_keys for a docket system, used to derive its leading edge."""
