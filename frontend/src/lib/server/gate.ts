@@ -31,6 +31,7 @@ export type GateVerdict = 'pass' | 'challenge' | 'unconfigured';
 
 export interface GateRequest {
 	pathname: string;
+	search?: string;
 	ip: string | null | undefined;
 	userAgent: string | null | undefined;
 	cookie: string | undefined;
@@ -41,20 +42,38 @@ const openExact = new Set<string>(policy.open.exact);
 const openPrefixes: string[] = policy.open.prefix;
 const openExtensions = new Set<string>(policy.open.extensions);
 const publicPatterns = {} as Record<GateSite, RegExp[]>;
+const queryGated = {} as Record<GateSite, { paths: RegExp[]; params: Set<string> }>;
 for (const site of Object.keys(policy.sites) as GateSite[]) {
 	publicPatterns[site] = policy.sites[site].public.map((source) => new RegExp(source));
+	const qg = policy.sites[site].query_gated ?? { paths: [], params: [] };
+	queryGated[site] = {
+		paths: qg.paths.map((source: string) => new RegExp(source)),
+		params: new Set<string>(qg.params)
+	};
 }
 
-export function isOpenPath(site: GateSite, pathname: string): boolean {
+function hasGatedQuery(site: GateSite, pathname: string, search?: string): boolean {
+	if (!search || search.length <= 1) return false;
+	const rule = queryGated[site];
+	if (!rule.params.size || !rule.paths.some((pattern) => pattern.test(pathname))) return false;
+	const params = new URLSearchParams(search);
+	for (const key of params.keys()) {
+		if (rule.params.has(key)) return true;
+	}
+	return false;
+}
+
+export function isOpenPath(site: GateSite, pathname: string, search?: string): boolean {
 	if (openExact.has(pathname)) return true;
 	if (openPrefixes.some((prefix) => pathname.startsWith(prefix))) return true;
 	const dot = pathname.lastIndexOf('.');
 	if (dot > pathname.lastIndexOf('/') && openExtensions.has(pathname.slice(dot + 1).toLowerCase())) return true;
+	if (hasGatedQuery(site, pathname, search)) return false;
 	return publicPatterns[site].some((pattern) => pattern.test(pathname));
 }
 
 export async function gateVerdict(site: GateSite, request: GateRequest): Promise<GateVerdict> {
-	if (isOpenPath(site, request.pathname)) return 'pass';
+	if (isOpenPath(site, request.pathname, request.search)) return 'pass';
 	if (admittedCrawler(request.ip, request.userAgent)) return 'pass';
 	if (!request.secret) return 'unconfigured';
 	return (await verifyCookie(request.secret, request.cookie, request.ip)) ? 'pass' : 'challenge';
@@ -68,8 +87,8 @@ export async function gateVerdict(site: GateSite, request: GateRequest): Promise
  * to anyone in that colo for its max-age (measured on engagic.org,
  * 2026-10-14). Browsers may still cache it privately for the same max-age.
  */
-export function keepPrivate(site: GateSite, pathname: string, response: Response): Response {
-	if (isOpenPath(site, pathname)) return response;
+export function keepPrivate(site: GateSite, pathname: string, response: Response, search?: string): Response {
+	if (isOpenPath(site, pathname, search)) return response;
 	const maxAge = (response.headers.get('cache-control') || '').match(/max-age=\d+/);
 	const value = maxAge ? `private, ${maxAge[0]}` : 'private, no-store';
 	try {

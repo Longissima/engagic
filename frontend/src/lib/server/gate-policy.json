@@ -46,7 +46,11 @@
 				"^/auth(/|$)",
 				"^/dashboard(/|$)",
 				"^/funnel(/|$)"
-			]
+			],
+			"query_gated": {
+				"paths": [],
+				"params": []
+			}
 		},
 		"motioncount": {
 			"public": [
@@ -62,7 +66,31 @@
 				"^/welcome/?$",
 				"^/account/?$",
 				"^/search/?$"
-			]
+			],
+			"query_gated": {
+				"paths": [
+					"^/$",
+					"^/(bonds|infrastructure|land-use|public-sector|accountability)(/[a-z-]+)?/?$",
+					"^/feed/",
+					"^/search/?$"
+				],
+				"params": [
+					"q",
+					"find",
+					"state",
+					"step",
+					"sort",
+					"open",
+					"domain",
+					"sale",
+					"sector",
+					"delivery",
+					"vehicle",
+					"ceqa",
+					"denial",
+					"before"
+				]
+			}
 		},
 		"spygov": {
 			"public": [
@@ -72,7 +100,11 @@
 				"^/auth(/|$)",
 				"^/donate(/|$)",
 				"^/og/"
-			]
+			],
+			"query_gated": {
+				"paths": [],
+				"params": []
+			}
 		}
 	},
 	"preview_agents": [
