@@ -206,6 +206,7 @@ class Fetcher:
         city_bananas: List[str],
         *,
         ranges: Optional[Dict[str, DateRange]] = None,
+        vendor_filter: Optional[str] = None,
     ) -> List[SyncResult]:
         """Canonical sync path. Sync the given jurisdictions.
 
@@ -236,15 +237,16 @@ class Fetcher:
 
         by_vendor: Dict[str, List[Jurisdiction]] = {}
         for city in cities:
-            if city.vendor not in VENDOR_ADAPTERS:
+            lane_vendor = vendor_filter or city.vendor
+            if lane_vendor not in VENDOR_ADAPTERS:
                 logger.debug(
                     "skipping city - no adapter",
                     banana=city.banana,
-                    vendor=city.vendor,
+                    vendor=lane_vendor,
                 )
-                results.append(SyncResult(city_banana=city.banana, status=SyncStatus.SKIPPED, error_message=f"No adapter for vendor {city.vendor}"))
+                results.append(SyncResult(city_banana=city.banana, status=SyncStatus.SKIPPED, error_message=f"No adapter for vendor {lane_vendor}"))
                 continue
-            by_vendor.setdefault(city.vendor, []).append(city)
+            by_vendor.setdefault(lane_vendor, []).append(city)
 
         sync_stats = await self.db.jurisdictions.get_city_sync_stats(
             list(dict.fromkeys(city.banana for city in cities))
@@ -273,7 +275,9 @@ class Fetcher:
                     city_start = time.time()
                     try:
                         result = await self._sync_city_with_retry(
-                            city, date_range=(ranges or {}).get(city.banana)
+                            city,
+                            date_range=(ranges or {}).get(city.banana),
+                            vendor_filter=vendor_filter,
                         )
                     except asyncio.CancelledError:
                         raise
@@ -343,13 +347,49 @@ class Fetcher:
         *,
         max_retries: int = 3,
         date_range: Optional[DateRange] = None,
+        vendor_filter: Optional[str] = None,
     ) -> SyncResult:
         """Sync a city across its primary vendor and any extra_vendors.
 
+        When `vendor_filter` is set (by a per-vendor sweep lane), only matching
+        vendor streams run so each lane stays independent without double-syncing.
         Primary runs first; extras run sequentially afterward (rate-limited per vendor).
         All streams key off the same banana, so meetings/matters/items merge naturally.
         The aggregate SyncResult sums counts; status degrades to FAILED if any pass failed
         and primary succeeded (full failure keeps FAILED from primary)."""
+        if vendor_filter is not None:
+            streams: List[Tuple[str, str]] = []
+            if city.vendor == vendor_filter and city.slug:
+                streams.append((city.vendor, city.slug))
+            for extra in city.extra_vendors or []:
+                ev_vendor, ev_slug = extra.get("vendor"), extra.get("slug")
+                if ev_vendor == vendor_filter and ev_slug:
+                    streams.append((ev_vendor, ev_slug))
+            if not streams:
+                return SyncResult(
+                    city_banana=city.banana,
+                    status=SyncStatus.SKIPPED,
+                    error_message=f"No configured stream for vendor {vendor_filter}",
+                )
+            aggregate: Optional[SyncResult] = None
+            for stream_vendor, stream_slug in streams:
+                if not self.is_running:
+                    return SyncResult(
+                        city_banana=city.banana,
+                        status=SyncStatus.CANCELLED,
+                        error_message="Sync interrupted before all vendor streams completed",
+                    )
+                res = await self._sync_vendor_with_retry(
+                    city,
+                    stream_vendor,
+                    stream_slug,
+                    max_retries=max_retries,
+                    date_range=date_range if stream_vendor == city.vendor else None,
+                )
+                aggregate = res if aggregate is None else _merge_sync_results(aggregate, res)
+            assert aggregate is not None
+            return aggregate
+
         if not city.vendor:
             return SyncResult(city_banana=city.banana, status=SyncStatus.SKIPPED,
                               error_message="No vendor configured")
@@ -657,13 +697,19 @@ class Fetcher:
         max_retries: int = 3,
         *,
         date_range: Optional[DateRange] = None,
+        vendor_filter: Optional[str] = None,
     ) -> SyncResult:
         """Run independently retried vendor passes, then checkpoint the city.
 
-        A targeted (date_range) sync does not checkpoint: last_synced_at means
-        the whole window was refreshed, and the sweep relies on that."""
-        result = await self._sync_city(city, max_retries=max_retries, date_range=date_range)
+        A targeted (date_range) sync or an extra-vendor-only pass does not
+        checkpoint primary `last_synced_at`: that timestamp belongs to the
+        primary vendor's full window, and the sweep relies on it."""
+        result = await self._sync_city(
+            city, max_retries=max_retries, date_range=date_range, vendor_filter=vendor_filter
+        )
         if result.status != SyncStatus.COMPLETED or date_range is not None:
+            return result
+        if vendor_filter is not None and vendor_filter != city.vendor:
             return result
 
         try:

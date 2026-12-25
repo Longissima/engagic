@@ -56,43 +56,63 @@ class Sweeper:
         self.db = db
         self.conductor = conductor
         self.shutdown = asyncio.Event()
-        self.failures: Dict[str, Tuple[int, float]] = {}  # banana -> (failures, retry at, monotonic)
+        self.failures: Dict[Tuple[str, str], Tuple[int, float]] = {}  # (banana, vendor) -> (failures, retry_at)
+        self.extra_synced: Dict[Tuple[str, str], float] = {}          # (banana, vendor) -> monotonic last sync
         self.lanes: Dict[str, asyncio.Task] = {}
 
-    def backed_off(self) -> list:
+    def backed_off(self, vendor: str) -> list:
         now = time.monotonic()
-        return [banana for banana, (_, retry_at) in self.failures.items() if retry_at > now]
+        return [
+            banana for (banana, v), (_, retry_at) in self.failures.items()
+            if v == vendor and retry_at > now
+        ]
 
-    def record(self, results) -> None:
+    def record(self, vendor: str, results, *, extra_bananas: frozenset = frozenset()) -> None:
         now = time.monotonic()
         for result in results:
+            key = (result.city_banana, vendor)
             if result.status is SyncStatus.COMPLETED:
-                self.failures.pop(result.city_banana, None)
+                self.failures.pop(key, None)
+                if result.city_banana in extra_bananas:
+                    self.extra_synced[key] = now
                 continue
             if result.status is SyncStatus.DEFERRED:
                 # A tunnel outage is no fact about the jurisdiction: its count stands.
-                count = self.failures.get(result.city_banana, (0, 0.0))[0]
-                self.failures[result.city_banana] = (count, now + DEFERRED_RETRY_SECONDS * random.uniform(0.9, 1.1))
+                count = self.failures.get(key, (0, 0.0))[0]
+                self.failures[key] = (count, now + DEFERRED_RETRY_SECONDS * random.uniform(0.9, 1.1))
                 continue
             # SKIPPED (no view_id, NEEDS_FIX slug) backs off like a failure: it is
             # config, and an hourly retry cannot fix it.
-            count = self.failures.get(result.city_banana, (0, 0.0))[0] + 1
+            count = self.failures.get(key, (0, 0.0))[0] + 1
             delay = min(RETRY_CEILING_SECONDS, RETRY_FLOOR_SECONDS * 2 ** (count - 1))
-            self.failures[result.city_banana] = (count, now + delay * random.uniform(0.9, 1.1))
+            self.failures[key] = (count, now + delay * random.uniform(0.9, 1.1))
 
     async def run_lane_once(self, vendor: str) -> int:
+        excluded = self.backed_off(vendor)
         bananas = await self.db.pulse.list_sweep_due(
             vendor,
             floor_seconds=SWEEP_FLOOR_SECONDS,
             watched_seconds=WATCHED_SAFETY_SECONDS,
-            exclude=self.backed_off(),
+            exclude=excluded,
             limit=BATCH_SIZE,
         )
+        now = time.monotonic()
+        extra_due: list = []
+        remaining = BATCH_SIZE - len(bananas)
+        if remaining > 0:
+            extra_candidates = await self.db.pulse.list_extra_sweep_targets(
+                vendor, exclude=[*excluded, *bananas], limit=BATCH_SIZE * 4
+            )
+            extra_due = [
+                b for b in extra_candidates
+                if now - self.extra_synced.get((b, vendor), float("-inf")) >= SWEEP_FLOOR_SECONDS
+            ][:remaining]
+            bananas = [*bananas, *extra_due]
         if not bananas:
             return 0
         started = time.monotonic()
-        results = await self.conductor.run_sync_cycle(bananas, command="sweep")
-        self.record(results)
+        results = await self.conductor.run_sync_cycle(bananas, command="sweep", vendor_filter=vendor)
+        self.record(vendor, results, extra_bananas=frozenset(extra_due))
         logger.info(
             "sweep cycle",
             vendor=vendor,

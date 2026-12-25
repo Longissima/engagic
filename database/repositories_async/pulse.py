@@ -135,9 +135,52 @@ class PulseRepository(BaseRepository):
 
     async def list_sweep_vendors(self) -> List[str]:
         rows = await self._fetch(
-            "SELECT DISTINCT vendor FROM jurisdictions WHERE status = 'active' AND vendor IS NOT NULL"
+            """
+            SELECT DISTINCT vendor FROM (
+                SELECT vendor
+                FROM jurisdictions
+                WHERE status = 'active' AND vendor IS NOT NULL
+                UNION
+                SELECT ev->>'vendor' AS vendor
+                FROM jurisdictions,
+                     jsonb_array_elements(
+                         CASE WHEN jsonb_typeof(extra_vendors) = 'array'
+                              THEN extra_vendors ELSE '[]'::jsonb END
+                     ) AS ev
+                WHERE status = 'active' AND COALESCE(ev->>'vendor', '') <> ''
+            ) v
+            """
         )
         return [row["vendor"] for row in rows]
+
+    async def list_extra_sweep_targets(
+        self,
+        vendor: str,
+        *,
+        exclude: Sequence[str],
+        limit: int,
+    ) -> List[str]:
+        """Active jurisdictions declaring `vendor` in extra_vendors (independent of primary vendor)."""
+        rows = await self._fetch(
+            """
+            SELECT DISTINCT j.banana
+            FROM jurisdictions j,
+                 jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(j.extra_vendors) = 'array'
+                          THEN j.extra_vendors ELSE '[]'::jsonb END
+                 ) AS ev
+            WHERE j.status = 'active'
+              AND j.vendor IS DISTINCT FROM $1
+              AND ev->>'vendor' = $1
+              AND NOT (j.banana = ANY($2::text[]))
+            ORDER BY j.banana
+            LIMIT $3
+            """,
+            vendor,
+            list(exclude),
+            limit,
+        )
+        return [row["banana"] for row in rows]
 
     async def list_sweep_due(
         self,

@@ -316,6 +316,7 @@ class Conductor:
         *,
         command: str,
         ranges: Optional[Dict[str, DateRange]] = None,
+        vendor_filter: Optional[str] = None,
     ) -> List[SyncResult]:
         """Run one canonical sync cycle for the CLI, pulse, or the sweep."""
         run = await self.db.pipeline_lifecycle.start_run(
@@ -338,7 +339,9 @@ class Conductor:
                 metrics={"target_count": len(city_bananas)},
             )
             heartbeat = asyncio.create_task(self._heartbeat_run(run_id))
-            results = await self.fetcher.sync_cities(city_bananas, ranges=ranges)
+            results = await self.fetcher.sync_cities(
+                city_bananas, ranges=ranges, vendor_filter=vendor_filter
+            )
             outbox_published = await self.processor.publish_due_outbox(city_bananas)
             # Refresh planner statistics while the load is fresh. Autovacuum is
             # reactive and lags a bulk insert, so without this every reader plans
